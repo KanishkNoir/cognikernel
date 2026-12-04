@@ -8,11 +8,54 @@ from cognikernel.config import EXPECTED_PROJECTION_VERSION, EXPECTED_SCHEMA_VERS
 _MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
+class NewerSchemaError(RuntimeError):
+    """A store belongs to a newer runtime."""
+
+    def __init__(self, version: int) -> None:
+        super().__init__(
+            f"Database schema v{version} is newer than this runtime supports "
+            f"(v{EXPECTED_SCHEMA_VERSION}). Upgrade CogniKernel to use this store."
+        )
+
+
+def read_schema_version(conn: sqlite3.Connection) -> int | None:
+    """Read the version from an existing store without bootstrapping it."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    except sqlite3.OperationalError:
+        # An empty database has no meta table. Other errors must reach the caller.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
+            return None
+        raise
+    return int(row[0]) if row else None
+
+
+def require_supported_schema(version: int | None) -> None:
+    if version is not None and version > EXPECTED_SCHEMA_VERSION:
+        raise NewerSchemaError(version)
+
+
+def needs_store_setup(conn: sqlite3.Connection) -> bool:
+    """Check whether a query must initialize or migrate the store first."""
+    version = read_schema_version(conn)
+    require_supported_schema(version)
+    if (
+        version != EXPECTED_SCHEMA_VERSION
+        or _read_projection_version(conn) != EXPECTED_PROJECTION_VERSION
+    ):
+        return True
+
+    from cognikernel.storage.fts import fts_available, fts_enabled
+
+    return not fts_enabled(conn) and fts_available(conn)
+
+
 def run_migrations(conn: sqlite3.Connection) -> None:
     """Apply all pending schema migrations and validate the projection version.
 
     Safe to call on every startup — idempotent by design.
     """
+    require_supported_schema(read_schema_version(conn))
     _bootstrap_meta(conn)
     _run_schema_migrations(conn)
     _check_projection_version(conn)
@@ -75,8 +118,9 @@ def _run_schema_migrations(conn: sqlite3.Connection) -> None:
         ).fetchone()[0]
     )
 
+    require_supported_schema(current)
     # Fast path: already up-to-date — no writes, no file I/O, no lock contention.
-    if current >= EXPECTED_SCHEMA_VERSION:
+    if current == EXPECTED_SCHEMA_VERSION:
         return
 
     # Migrations that rebuild a table with inbound foreign keys (e.g. widening a
@@ -102,62 +146,49 @@ def _apply_pending(conn: sqlite3.Connection, current: int) -> None:
             continue
 
         sql = migration_file.read_text(encoding="utf-8")
-        # Atomicity (audit P1): the migration body AND its version bump must commit
-        # as ONE transaction. Previously the script ran (auto-committing each DDL)
-        # and the version was bumped in a separate commit, so a crash mid-script —
-        # e.g. after a table RENAME but before the rebuild — left a half-applied
-        # schema still recorded at the OLD version. The next startup re-ran the
-        # migration, the RENAME failed (the table was already gone), and the DB
-        # never booted again. Wrapping in an explicit BEGIN/COMMIT makes it
-        # all-or-nothing: executescript implicitly COMMITs any pending tx first,
-        # then runs our script verbatim, so the BEGIN we own brackets the whole
-        # unit. Migration .sql files must NOT contain their own BEGIN/COMMIT or
-        # transaction-incompatible statements (PRAGMA/VACUUM) — none do today.
-        script = (
-            "BEGIN;\n"
-            f"{sql}\n"
-            f"UPDATE meta SET value = '{version}' WHERE key = 'schema_version';\n"
-            "COMMIT;"
-        )
-        try:
-            conn.executescript(script)
-        except sqlite3.OperationalError:
-            # T-104 (#14): two connections can both read `current` before either
-            # has applied this file (the read above takes no lock), then race to
-            # apply it -- the LOSER's own DDL collides with the WINNER's
-            # already-committed columns/tables/indexes ("duplicate column name",
-            # "table already exists", ...). Roll back the loser's half-applied
-            # attempt, then check the ACTUAL, current schema_version: if it has
-            # already reached this file's version, someone else genuinely
-            # finished this migration while we were racing them, so this is a
-            # benign no-op, not a failure -- move on to the next pending file.
-            # A real syntax/logic error in the migration itself cannot produce
-            # this outcome, since schema_version only ever advances inside a
-            # migration's own successful, committed transaction.
-            conn.rollback()
-            fresh = int(
-                conn.execute(
-                    "SELECT value FROM meta WHERE key = 'schema_version'"
-                ).fetchone()[0]
-            )
-            if fresh >= version:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # A competing process may have upgraded the store since the
+            # initial read. Recheck with the write lock held. Table rebuilds
+            # can succeed when repeated, so a DDL error is no race detector.
+            current = int(conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()[0])
+            require_supported_schema(current)
+            if version <= current:
                 continue
-            raise
-        except Exception:
-            # On a mid-script failure the BEGIN transaction is left open; roll it
-            # back so the partial schema change is discarded and the DB stays at
-            # `current`, then re-raise so startup surfaces the bad migration.
-            conn.rollback()
-            raise
+            _execute_migration_sql(conn, sql)
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                (str(version),),
+            )
+
+
+def _execute_migration_sql(conn: sqlite3.Connection, sql: str) -> None:
+    """Execute statements inside the caller's transaction.
+
+    executescript would commit the transaction before running the script.
+    SQLite's statement parser handles quoted semicolons and trigger bodies.
+    """
+    fragments = sql.split(";")
+    statement = ""
+    for fragment in fragments[:-1]:
+        statement += fragment + ";"
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    statement += fragments[-1]
+    if statement.strip():
+        conn.execute(statement)
+
+
+def _read_projection_version(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'projection_version'").fetchone()
+    return int(row[0]) if row else None
 
 
 def _check_projection_version(conn: sqlite3.Connection) -> None:
-    stored = int(
-        conn.execute(
-            "SELECT value FROM meta WHERE key = 'projection_version'"
-        ).fetchone()[0]
-    )
-    if stored == EXPECTED_PROJECTION_VERSION:
+    if _read_projection_version(conn) == EXPECTED_PROJECTION_VERSION:
         return
 
     # Projection schema changed — wipe cached projections and rebuild from events.

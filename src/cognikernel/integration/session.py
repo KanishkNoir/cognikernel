@@ -2,22 +2,37 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
+from cognikernel import __version__
 from cognikernel.config import Config
 from cognikernel.storage.connection import (
+    ProjectResolution,
     get_connection,
     get_db_path,
-    project_root,
+    get_readonly_connection,
+    project_scope_paths,
+    resolve_project,
     resolve_project_id,
 )
-from cognikernel.storage.migrations import run_migrations
+from cognikernel.storage.migrations import (
+    NewerSchemaError,
+    read_schema_version,
+    require_supported_schema,
+    run_migrations,
+)
 from cognikernel.storage.projections import Projection, load_or_rebuild
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from cognikernel.storage.events import Event
+    from cognikernel.storage.evidence import RawEvidence
+    from cognikernel.storage.jobs import ExtractionJob
 
 _log = logging.getLogger("cognikernel.integration")
 
@@ -27,23 +42,23 @@ def init_project(
     config: Config | None = None,
 ) -> str:
     """Create and migrate the DB for a project. Idempotent. Returns project_id."""
-    config = config or Config.load(project_path=project_path)
-    project_id = resolve_project_id(project_path, config)
+    config = config or Config.load(project_path=project_scope_paths(project_path)[0])
+    resolved = resolve_project(project_path, config)
+    project_id = resolved.project_id
     db_path = get_db_path(config, project_id)
-    with get_connection(db_path) as conn:
+    with get_connection(db_path) as conn, conn:
         run_migrations(conn)
-        # Persist the resolved path so resource discovery can reverse-map
-        # project_id → path (cognikernel://projects MCP resource, CK-5).
-        #
-        # Records the REPO ROOT, matching what resolve_project_id just hashed
-        # (#33). Storing the raw path here would leave the equivalence index
-        # disagreeing with the id: a later call from the repo root would hash
-        # to this store while the recorded path pointed at a subdirectory.
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('project_path', ?)",
-            (str(project_root(project_path)),),
+        conn.executemany(
+            """
+            INSERT INTO meta (key, value) VALUES (?, ?)
+            ON CONFLICT (key) DO UPDATE SET value=excluded.value
+            WHERE meta.value != excluded.value
+            """,
+            [
+                ("project_path", resolved.project_path),
+                ("project_registration", "identity" if config.project_identity else "path"),
+            ],
         )
-        conn.commit()
     _log.info("init_project.done", extra={"project_id": project_id, "db": str(db_path)})
     return project_id
 
@@ -64,129 +79,34 @@ def session_end(
     Returns a stats dict with keys: extracted, inserted, updated,
     superseded, cascaded, archived.
     """
-    from cognikernel.extraction.pipeline import SessionMetadata, extract_session
-    from cognikernel.delta.merge import execute_merge
-    from cognikernel.storage.cursors import (
-        get_cursor, save_cursor,
-        slice_jsonl_for_extraction, slice_storage_delta,
-    )
-    from cognikernel.storage.evidence import store_evidence
-    from cognikernel.storage.jobs import ack_stage, enqueue_extraction, fail_job, recover_stuck_running_jobs
+    from cognikernel.delta.supersede_xenc import set_diagnostics_dir
 
     config = config or Config.load(project_path=project_path)
-    from cognikernel.delta.supersede_xenc import set_diagnostics_dir
     set_diagnostics_dir(config.cognikernel_dir)
     project_id = resolve_project_id(project_path, config)
     db_path = get_db_path(config, project_id)
-
-    # I2: delta extraction — process only new JSONL lines since last firing.
-    # I3: delta storage — store only new lines, chain-linked to previous chunk.
-    # Fail-open: cursor miss or compaction detected -> full extraction + full store.
-    raw_jsonl = evidence_content if isinstance(evidence_content, str) else transcript
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
-        recover_stuck_running_jobs(conn)
-        cursor = get_cursor(conn, project_id, session_id)
-
-    extraction_slice, new_line_count, new_anchor = slice_jsonl_for_extraction(
-        raw_jsonl, cursor
+    content = transcript if evidence_content is None else evidence_content
+    # The plain-text API also accepts opaque evidence alongside its prose.
+    extraction_transcript = None
+    if (
+        isinstance(content, bytes)
+        and evidence_source_type not in {"jsonl_transcript", "codex_rollout"}
+        and content.decode("utf-8", errors="replace") != transcript
+    ):
+        extraction_transcript = transcript
+    capture, job = _capture_extraction(
+        db_path, project_id, session_id, content, evidence_source_type,
+        evidence_source_path, git_diff, head_sha,
+        inline=True, extraction_transcript=extraction_transcript,
     )
-    storage_bytes, is_delta_store, has_new = slice_storage_delta(raw_jsonl, cursor)
-    if not has_new:
-        # Nothing new since the cursor — storing again would collide on
-        # content_sha256 and hand back a terminal job (ack would raise).
-        _log.info("session_end.no_new_content", extra={"session_id": session_id})
+    if job is None:
         return {
             "extracted": 0, "inserted": 0, "updated": 0,
             "superseded": 0, "cascaded": 0, "archived": 0,
-            "evidence_id": None, "job_id": None, "delta_mode": False,
+            **capture,
         }
-    delta_mode = cursor is not None and extraction_slice != raw_jsonl
 
-    # Use the chain's previous evidence id when storing a delta chunk.
-    prev_ev_id = cursor.last_evidence_id if (is_delta_store and cursor) else None
-
-    with get_connection(db_path) as conn:
-        evidence_id = store_evidence(
-            conn,
-            project_id=project_id,
-            session_id=session_id,
-            source_type=evidence_source_type,
-            content=storage_bytes if is_delta_store else (
-                evidence_content if evidence_content is not None else transcript
-            ),
-            source_path=evidence_source_path,
-            metadata={
-                "git_diff": bool(git_diff), "delta_mode": delta_mode,
-                "chain_delta": is_delta_store,
-                **({"head_sha": head_sha} if head_sha else {}),
-            },
-            prev_evidence_id=prev_ev_id,
-        )
-        job_id = enqueue_extraction(
-            conn,
-            project_id=project_id,
-            session_id=session_id,
-            evidence_id=evidence_id,
-            job_category="extract.transcript",
-        )
-        ack_stage(conn, job_id, "OBSERVED", output_ref=f"raw_evidence:{evidence_id}")
-
-    now = int(time.time() * 1000)
-    session_meta = SessionMetadata(
-        project_id=project_id,
-        session_id=session_id,
-        started_at=now,
-        ended_at=now,
-        project_root=str(Path(project_path).resolve()),
-    )
-    try:
-        # Extract from the delta slice (or full transcript on first/fallback run).
-        candidates = extract_session(
-            extraction_slice, session_meta, git_diff=git_diff, extractor=config.extractor
-        )
-        for event in candidates:
-            event.evidence_id = evidence_id
-            event.captured_at_sha = head_sha
-
-        with get_connection(db_path) as conn:
-            ack_stage(conn, job_id, "PARSED", output_ref=f"events:{len(candidates)}")
-            ack_stage(conn, job_id, "CLASSIFIED", output_ref=f"events:{len(candidates)}")
-            stats = execute_merge(
-                conn, session_id, candidates,
-                embed_events=config.embedding_enabled,
-                use_cross_encoder=config.cross_encoder_supersession,
-                ground=build_grounding_context(conn, project_id, project_path),
-            )
-            ack_stage(
-                conn,
-                job_id,
-                "MERGED",
-                output_ref=json_like_stats(stats),
-            )
-            # Advance cursor only after a successful merge — never on exception.
-            # Monotonic guard (F7, mirroring process_jobs): `failures --replay`
-            # re-enters here with an OLD reconstructed transcript; it must never
-            # rewind the cursor below what a newer run already committed.
-            latest = get_cursor(conn, project_id, session_id)
-            if latest is None or new_line_count >= latest.last_line_count:
-                save_cursor(conn, project_id, session_id, new_line_count, new_anchor,
-                            last_evidence_id=evidence_id)
-            _update_symbol_graph(conn, project_id, str(project_path), git_diff, session_id=session_id)
-            ack_stage(conn, job_id, "PROJECTED", output_ref="projection:invalidated")
-            ack_stage(conn, job_id, "COMPLETED", output_ref="session_end")
-    except Exception as exc:
-        with get_connection(db_path) as conn:
-            try:
-                fail_job(conn, job_id, "EXTRACTOR_BUG", str(exc))
-            except Exception:
-                pass
-        raise
-
-    stats["extracted"] = len(candidates)
-    stats["evidence_id"] = evidence_id
-    stats["job_id"] = job_id
-    stats["delta_mode"] = delta_mode
+    stats = _process_extraction_job(db_path, project_path, config, job, completed_ref="session_end")
     _log.info("session_end.done", extra={"session_id": session_id, **stats})
     return stats
 
@@ -206,97 +126,246 @@ def session_capture(
     evidence_source_type: str = "jsonl_transcript",
     evidence_source_path: str = "",
     head_sha: str | None = None,
+    *,
+    resolved_project: ProjectResolution | None = None,
 ) -> dict[str, Any]:
-    """Store evidence + enqueue extraction job. Returns immediately without extracting.
+    """Store the capture and enqueue its extraction without running the worker."""
+    config = config or Config.load(project_path=project_path)
+    resolved_project = resolved_project or resolve_project(project_path, config)
+    project_id = resolved_project.project_id
+    db_path = get_db_path(config, project_id)
+    stats, _ = _capture_extraction(
+        db_path, project_id, session_id, raw_jsonl, evidence_source_type,
+        evidence_source_path, git_diff, head_sha,
+    )
+    _log.info("session_capture.done", extra={"session_id": session_id, **stats})
+    return stats
 
-    This is the capture half of the I4 decoupled pipeline. It performs the fast,
-    I/O-only work: delta evidence storage (I3 chain) + job enqueue. The slow work
-    (extract_session + execute_merge + symbol graph) is handled by process_jobs()
-    in the long-lived MCP worker or an explicitly invoked CLI worker.
 
-    When the transcript has no new lines since the cursor, returns
-    {"job_id": None, ...} and stores nothing — re-storing identical content
-    would collide on content_sha256 and return a possibly-terminal job.
-
-    A git diff, when provided, is persisted as its own raw_evidence row
-    (source_type='git_diff') and linked via the transcript evidence's metadata
-    so the worker can pass it to extraction + the symbol graph. (Gamma
-    post-mortem F5: the diff content used to be silently dropped.)
-
-    `head_sha` (T-103 / #13), when provided, rides the same evidence metadata
-    dict as git_diff_evidence_id rather than a new column or job field --
-    process_jobs reads it back and stamps every event this session produces
-    with captured_at_sha. None outside a git work tree or on a repo with no
-    commits; never guessed.
-
-    Returns {"job_id": int|None, "evidence_id": int|None, "delta_mode": bool}.
-    """
+def _capture_extraction(
+    db_path: Path,
+    project_id: str,
+    session_id: str,
+    content: str | bytes,
+    source_type: str,
+    source_path: str,
+    git_diff: str | None,
+    head_sha: str | None,
+    *,
+    inline: bool = False,
+    extraction_transcript: str | None = None,
+) -> tuple[dict[str, Any], ExtractionJob | None]:
     from cognikernel.storage.cursors import get_cursor, slice_storage_delta
     from cognikernel.storage.evidence import store_evidence
-    from cognikernel.storage.jobs import enqueue_extraction, recover_stuck_running_jobs
+    from cognikernel.storage.jobs import ack_stage, enqueue_extraction, get_job, recover_orphaned_jobs
 
-    config = config or Config.load(project_path=project_path)
-    project_id = resolve_project_id(project_path, config)
-    db_path = get_db_path(config, project_id)
-
+    raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
     with get_connection(db_path) as conn:
         run_migrations(conn)
-        # 30-min grace: must exceed any plausible live merge so capture never
-        # dead-letters a job the worker is actively processing between acks.
-        recover_stuck_running_jobs(conn, stale_after_ms=30 * 60 * 1000)
-        cursor = get_cursor(conn, project_id, session_id)
+        recover_orphaned_jobs(
+            conn, _pid_alive, project_id=project_id,
+            stale_after_ms=(5 if inline else 30) * 60 * 1000,
+        )
+        cursor = get_cursor(conn, project_id, session_id, source_type=source_type)
+        if extraction_transcript is not None:
+            cursor = None  # Opaque evidence cannot supply a transcript prefix.
+        delta, is_delta, has_new = slice_storage_delta(raw, cursor)
+        if not has_new:
+            return {"job_id": None, "evidence_id": None, "delta_mode": False}, None
 
-    storage_bytes, is_delta_store, has_new = slice_storage_delta(raw_jsonl, cursor)
-    if not has_new:
-        _log.info("session_capture.no_new_content", extra={"session_id": session_id})
-        return {"job_id": None, "evidence_id": None, "delta_mode": False}
-
-    prev_ev_id = cursor.last_evidence_id if (is_delta_store and cursor) else None
-
-    with get_connection(db_path) as conn:
-        metadata: dict[str, Any] = {"chain_delta": is_delta_store}
+        prev_id = cursor.last_evidence_id if is_delta and cursor is not None else None
+        metadata: dict[str, Any] = {"chain_delta": is_delta}
         if head_sha:
             metadata["head_sha"] = head_sha
-        if git_diff:
-            git_ev_id = store_evidence(
-                conn,
-                project_id=project_id,
-                session_id=session_id,
-                source_type="git_diff",
-                content=git_diff,
-                metadata={"for_session": session_id},
+        if extraction_transcript is not None:
+            metadata["extraction_transcript"] = extraction_transcript
+
+        job = None
+        with conn:
+            if git_diff:
+                metadata["git_diff_evidence_id"] = store_evidence(
+                    conn, project_id, session_id, "git_diff", git_diff,
+                    metadata={"for_session": session_id}, commit=False,
+                )
+            evidence_id = store_evidence(
+                conn, project_id, session_id, source_type, delta if is_delta else content,
+                source_path=source_path, metadata=metadata, prev_evidence_id=prev_id, commit=False,
             )
-            metadata["git_diff_evidence_id"] = git_ev_id
-
-        evidence_id = store_evidence(
-            conn,
-            project_id=project_id,
-            session_id=session_id,
-            source_type=evidence_source_type,
-            content=storage_bytes if is_delta_store else raw_jsonl,
-            source_path=evidence_source_path,
-            metadata=metadata,
-            prev_evidence_id=prev_ev_id,
-        )
-        job_id = enqueue_extraction(
-            conn,
-            project_id=project_id,
-            session_id=session_id,
-            evidence_id=evidence_id,
-            job_category="extract.transcript",
-        )
-    _log.info("session_capture.done", extra={
-        "session_id": session_id, "job_id": job_id,
-        "evidence_id": evidence_id, "is_delta": is_delta_store,
-    })
-    return {"job_id": job_id, "evidence_id": evidence_id, "delta_mode": is_delta_store}
+            job_id = enqueue_extraction(
+                conn, project_id, session_id, evidence_id, "extract.transcript", commit=False,
+            )
+            if inline:
+                queued = get_job(conn, job_id)
+                if queued.state not in {"claimed", "running", "completed"}:
+                    ack_stage(
+                        conn, job_id, "OBSERVED", output_ref=f"raw_evidence:{evidence_id}",
+                        claimant=f"inline-{os.getpid()}", commit=False,
+                    )
+                    job = queued
+    return {"job_id": job_id, "evidence_id": evidence_id, "delta_mode": is_delta}, job
 
 
-def _worker_log(project_id: str, msg: str) -> None:
+@dataclass
+class _ExtractedEvidence:
+    evidence: RawEvidence
+    candidates: list[Event]
+    git_diff: str | None
+    line_count: int
+    anchor: str
+    policy: dict[str, Any] | None
+
+
+def _extract_evidence(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    project_path: str | Path,
+    config: Config,
+    *,
+    job: ExtractionJob | None = None,
+) -> _ExtractedEvidence:
+    from cognikernel.extraction.pipeline import SessionMetadata, extract_session
+    from cognikernel.extraction.transcript import transcript_from_source
+    from cognikernel.storage.cursors import slice_jsonl_for_extraction
+    from cognikernel.storage.evidence import load_evidence, load_full_transcript
+
+    evidence = load_evidence(conn, evidence_id)
+    if evidence is None:
+        raise ValueError(f"Evidence {evidence_id} is missing from raw_evidence")
+    if not isinstance(evidence.metadata, dict):
+        raise ValueError(f"Evidence {evidence_id} has invalid metadata")
+    content = evidence.content.decode("utf-8", errors="replace")
+    if evidence.prev_evidence_id is not None:
+        raw = load_full_transcript(conn, evidence_id).decode("utf-8", errors="replace")
+        delta = content
+    else:
+        raw = evidence.metadata.get("extraction_transcript", content)
+        delta = None
+    extraction_slice, line_count, anchor = slice_jsonl_for_extraction(raw, None, captured_delta=delta)
+    transcript = transcript_from_source(evidence.source_type, extraction_slice)
+
+    git_diff = None
+    git_id = evidence.metadata.get("git_diff_evidence_id")
+    if git_id is not None:
+        git_evidence = load_evidence(conn, int(git_id))
+        if (
+            git_evidence is None or git_evidence.source_type != "git_diff"
+            or git_evidence.project_id != evidence.project_id
+        ):
+            raise ValueError(f"Evidence {evidence_id} references missing or invalid Git diff {git_id}")
+        git_diff = git_evidence.content.decode("utf-8", errors="replace")
+
+    meta = SessionMetadata(
+        # Older stores could enqueue jobs in different sessions for one raw row.
+        project_id=job.project_id if job is not None else evidence.project_id,
+        session_id=job.session_id if job is not None else evidence.session_id,
+        started_at=evidence.captured_at,
+        ended_at=evidence.captured_at,
+        project_root=str(Path(project_path).resolve()),
+    )
+    candidates = extract_session(transcript, meta, git_diff=git_diff, extractor=config.extractor)
+    for event in candidates:
+        event.evidence_id = evidence_id
+        event.captured_at_sha = evidence.metadata.get("head_sha")
+    policy = None
+    if meta.extraction_policy is not None:
+        policy = {
+            "version": 1,
+            "cognikernel_version": __version__,
+            "input_format": evidence.source_type,
+            "extractor": meta.extraction_policy,
+        }
+    return _ExtractedEvidence(evidence, candidates, git_diff, line_count, anchor, policy)
+
+
+def _merge_extracted_evidence(
+    conn: sqlite3.Connection,
+    extracted: _ExtractedEvidence,
+    project_path: str | Path,
+    config: Config,
+    *,
+    project_id: str,
+    session_id: str,
+) -> dict[str, Any]:
+    from cognikernel.delta.merge import execute_merge
+
+    return execute_merge(
+        conn, session_id, extracted.candidates,
+        embed_events=config.embedding_enabled,
+        use_cross_encoder=config.cross_encoder_supersession,
+        ground=build_grounding_context(conn, project_id, project_path),
+        evidence_id=extracted.evidence.id,
+        evidence_policy=extracted.policy,
+        diagnostics_dir=config.logs_dir if config.merge_diagnostics else None,
+    )
+
+
+def _process_extraction_job(
+    db_path: Path,
+    project_path: str | Path,
+    config: Config,
+    job: ExtractionJob,
+    *,
+    completed_ref: str,
+) -> dict[str, Any]:
+    from cognikernel.storage.cursors import get_cursor, save_cursor
+    from cognikernel.storage.jobs import ack_stage, fail_job
+
+    try:
+        with get_connection(db_path) as conn:
+            extracted = _extract_evidence(conn, job.evidence_id, project_path, config, job=job)
+            # Extraction can spend time in a model. Recheck the version before
+            # the first write on this connection.
+            require_supported_schema(read_schema_version(conn))
+            parsed_ref = f"events:{len(extracted.candidates)}"
+            ack_stage(conn, job.id, "PARSED", output_ref=parsed_ref)
+            ack_stage(conn, job.id, "CLASSIFIED", output_ref=parsed_ref)
+            stats = _merge_extracted_evidence(
+                conn, extracted, project_path, config, project_id=job.project_id, session_id=job.session_id,
+            )
+            ack_stage(conn, job.id, "MERGED", output_ref=json_like_stats(stats))
+            # Replayed or late jobs must leave a newer cursor in place.
+            if "extraction_transcript" not in extracted.evidence.metadata:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    latest = get_cursor(
+                        conn, job.project_id, job.session_id, source_type=extracted.evidence.source_type,
+                    )
+                    if latest is None or (extracted.line_count, job.evidence_id) >= (
+                        latest.last_line_count, latest.last_evidence_id or 0,
+                    ):
+                        save_cursor(
+                            conn, job.project_id, job.session_id,
+                            extracted.line_count, extracted.anchor, last_evidence_id=job.evidence_id,
+                        )
+            _update_symbol_graph(
+                conn, job.project_id, str(project_path), extracted.git_diff, session_id=job.session_id,
+            )
+            ack_stage(conn, job.id, "PROJECTED", output_ref="projection:invalidated")
+            ack_stage(conn, job.id, "COMPLETED", output_ref=completed_ref)
+    except NewerSchemaError:
+        raise
+    except Exception as exc:
+        with get_connection(db_path) as conn:
+            try:
+                fail_job(conn, job.id, "EXTRACTOR_BUG", str(exc))
+            except Exception:
+                pass
+        raise
+
+    return {
+        **stats,
+        "extracted": len(extracted.candidates),
+        "evidence_id": job.evidence_id,
+        "job_id": job.id,
+        "delta_mode": extracted.evidence.prev_evidence_id is not None,
+    }
+
+
+def _worker_log(project_id: str, msg: str, *, log_dir: Path | None = None) -> None:
     """Append a line to the worker log. Workers run detached with stdout/stderr
     on DEVNULL — without this, every failure is invisible (gamma post-mortem F2)."""
     try:
-        log_dir = Path.home() / ".cognikernel" / "logs"
+        log_dir = log_dir if log_dir is not None else Config.load().logs_dir
         log_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(log_dir / f"worker-{project_id}.log", "a", encoding="utf-8") as f:
@@ -306,80 +375,67 @@ def _worker_log(project_id: str, msg: str) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
-    """Best-effort liveness check for a pid. Unknown -> assume alive (conservative)."""
+    """Check process liveness conservatively when the OS denies inspection."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        synchronize = 0x00100000
+        handle = kernel.OpenProcess(synchronize, False, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER indicates that the PID no longer exists.
+            return ctypes.get_last_error() != 87
+        try:
+            # A signaled process handle means the process has exited.
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
+
     try:
-        if sys_platform_win32():
-            import ctypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            handle = ctypes.windll.kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION, False, pid
-            )
-            if handle:
-                ctypes.windll.kernel32.CloseHandle(handle)
-                return True
-            return False
-        else:
-            import os
-            os.kill(pid, 0)
-            return True
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except Exception:
-        return True  # can't tell — don't steal a possibly-live worker's lock
-
-
-def sys_platform_win32() -> bool:
-    import sys as _sys
-    return _sys.platform == "win32"
+    except OSError:
+        return True
+    return True
 
 
 def _acquire_worker_lock(
     project_id: str,
     cognikernel_dir: Path | None = None,
-    stale_after_s: int = 15 * 60,
-) -> Path | None:
-    """Single-flight guard: one worker per project (gamma post-mortem F2).
+) -> BinaryIO | None:
+    """Try to hold the project's worker lock until the returned file is closed."""
+    import errno
 
-    Without this, N drains pile onto the same SQLite file and starve each
-    other. Returns the lock path on success, None if another live worker
-    holds it.
-
-    The lock lives under `cognikernel_dir` — the same root as the project DB — so it
-    honours COGNIKERNEL_DIR / per-project config and works under a read-only home
-    (audit P2). A hardcoded ~/.cognikernel split-brained workers whose data dir was
-    relocated and broke entirely under a read-only home. Defaults to ~/.cognikernel
-    only when no dir is supplied (back-compat for direct callers/tests).
-
-    Takeover rules (I7c): the lock file stores the holder's pid. If that
-    process is dead — e.g. a worker killed by its caller — the lock is orphaned
-    and taken over IMMEDIATELY (waiting the 15-min age-out would block every
-    subsequent drain in the meantime). The
-    age-out remains as the fallback when pid liveness can't be determined.
-    """
-    import os
     base = cognikernel_dir if cognikernel_dir is not None else (Path.home() / ".cognikernel")
     lock_dir = base / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / f"worker-{project_id}.lock"
+    lock = (lock_dir / f"worker-{project_id}.lock").open("a+b")
+    # Keep the same file for all contenders. Unlinking would let a second
+    # worker lock a replacement file while the first still owns the old file.
     try:
-        with open(lock_path, "x", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
-        return lock_path
-    except FileExistsError:
-        try:
-            holder_pid: int | None = None
-            try:
-                holder_pid = int(lock_path.read_text(encoding="utf-8").strip())
-            except Exception:
-                pass
-            orphaned = holder_pid is not None and not _pid_alive(holder_pid)
-            aged_out = (time.time() - lock_path.stat().st_mtime) > stale_after_s
-            if orphaned or aged_out:
-                lock_path.write_text(str(os.getpid()), encoding="utf-8")  # takeover
-                return lock_path
-        except Exception:
-            pass
-        return None
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock.close()
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    return lock
 
 
 def process_jobs(
@@ -407,16 +463,15 @@ def process_jobs(
     "skipped": bool} — skipped=True means another worker held the lock.
     """
     import json as _json
-    import os
-    from cognikernel.delta.merge import execute_merge
-    from cognikernel.extraction.pipeline import SessionMetadata, extract_session
-    from cognikernel.extraction.transcript import transcript_from_source
-    from cognikernel.storage.cursors import get_cursor, save_cursor, slice_jsonl_for_extraction
-    from cognikernel.storage.evidence import load_evidence, load_full_transcript
+    from functools import partial
+
     from cognikernel.storage.jobs import (
-        ack_stage, claim_next_job, fail_job, list_jobs,
-        reclaim_stale_jobs, recover_orphaned_jobs, recover_stuck_running_jobs,
-        replay_dead_letter, WORKER_STALE_AFTER_MS,
+        DRAIN_CLAIMANT_PREFIX,
+        WORKER_STALE_AFTER_MS,
+        claim_next_job,
+        list_jobs,
+        recover_orphaned_jobs,
+        replay_dead_letter,
     )
 
     config = config or Config.load(project_path=project_path)
@@ -424,12 +479,13 @@ def process_jobs(
     set_diagnostics_dir(config.cognikernel_dir)
     project_id = resolve_project_id(project_path, config)
     db_path = get_db_path(config, project_id)
-    claimant = f"worker-{os.getpid()}"
+    claimant = f"{DRAIN_CLAIMANT_PREFIX}{os.getpid()}"
+    worker_log = partial(_worker_log, project_id, log_dir=config.logs_dir)
     processed = failed = replayed = 0
 
-    lock_path = _acquire_worker_lock(project_id, cognikernel_dir=config.cognikernel_dir)
-    if lock_path is None:
-        _worker_log(project_id, f"{claimant} exit: another worker holds the lock")
+    lock = _acquire_worker_lock(project_id, cognikernel_dir=config.cognikernel_dir)
+    if lock is None:
+        worker_log(f"{claimant} exit: another worker holds the lock")
         return {"processed": 0, "failed": 0, "replayed": 0, "skipped": True}
 
     try:
@@ -440,10 +496,10 @@ def process_jobs(
             try:
                 with get_connection(db_path) as conn:
                     run_migrations(conn)
-                    # Grace-free: claimant pid dead => job orphaned, requeue now.
-                    recover_orphaned_jobs(conn, _pid_alive)
-                    reclaim_stale_jobs(conn, stale_after_ms=WORKER_STALE_AFTER_MS)
-                    recover_stuck_running_jobs(conn, stale_after_ms=WORKER_STALE_AFTER_MS)
+                    recover_orphaned_jobs(
+                        conn, _pid_alive, project_id=project_id,
+                        owns_drain=True, stale_after_ms=WORKER_STALE_AFTER_MS,
+                    )
                     # Auto-replay ONLY process-killed jobs (failure_class TIMEOUT).
                     # POISON_INPUT / EXTRACTOR_BUG dead-letters need a human or a
                     # code fix — resurrecting them forever masks real bugs.
@@ -458,136 +514,68 @@ def process_jobs(
                             pass
                 last_exc = None
                 break
+            except NewerSchemaError as exc:
+                worker_log(f"{claimant} stopped: {exc}")
+                raise
             except Exception as exc:
                 last_exc = exc
-                _worker_log(project_id, f"{claimant} startup attempt {attempt + 1} failed: {exc}")
+                worker_log(f"{claimant} startup attempt {attempt + 1} failed: {exc}")
                 time.sleep(2.0 * (attempt + 1))
         if last_exc is not None:
-            _worker_log(project_id, f"{claimant} giving up after 3 startup attempts")
+            worker_log(f"{claimant} giving up after 3 startup attempts")
             return {"processed": 0, "failed": 0, "replayed": replayed, "skipped": False}
 
-        _worker_log(project_id, f"{claimant} started (replayed {replayed} TIMEOUT dead-letters)")
+        worker_log(f"{claimant} started (replayed {replayed} TIMEOUT dead-letters)")
 
         started_at = time.monotonic()
         budget = max_jobs
         while budget > 0:
             budget -= 1
             if time_budget_s is not None and (time.monotonic() - started_at) >= time_budget_s:
-                _worker_log(project_id, f"{claimant} time budget {time_budget_s}s exhausted — exiting "
+                worker_log(f"{claimant} time budget {time_budget_s}s exhausted — exiting "
                                         f"(remaining jobs stay queued for the next drain)")
                 break
             try:
                 with get_connection(db_path) as conn:
-                    job = claim_next_job(conn, "extract.transcript", claimant)
+                    job = claim_next_job(conn, "extract.transcript", claimant, project_id=project_id)
+                    if job is None:
+                        # A lost claim race can leave another runnable job queued.
+                        try:
+                            remaining = conn.execute(
+                                "SELECT COUNT(*) FROM extraction_jobs "
+                                "WHERE state IN ('queued','retryable_failure') "
+                                "AND job_category='extract.transcript' AND project_id=?",
+                                (project_id,),
+                            ).fetchone()[0]
+                        except Exception:
+                            break
+            except NewerSchemaError:
+                raise
             except Exception as exc:
-                _worker_log(project_id, f"{claimant} claim failed: {exc}")
+                worker_log(f"{claimant} claim failed: {exc}")
                 time.sleep(1.0)
                 continue
             if job is None:
-                # Empty queue OR race-lost claim. Check which before exiting.
-                try:
-                    with get_connection(db_path) as conn:
-                        remaining = conn.execute(
-                            "SELECT COUNT(*) FROM extraction_jobs "
-                            "WHERE state IN ('queued','retryable_failure') "
-                            "AND job_category='extract.transcript'"
-                        ).fetchone()[0]
-                    if remaining == 0:
-                        break
-                    time.sleep(0.3)
-                    continue
-                except Exception:
+                if remaining == 0:
                     break
+                time.sleep(0.3)
+                continue
 
             try:
-                with get_connection(db_path) as conn:
-                    full_bytes = load_full_transcript(conn, job.evidence_id)
-                    cursor = get_cursor(conn, project_id, job.session_id)
-                    evidence = load_evidence(conn, job.evidence_id)
-                    git_diff: str | None = None
-                    head_sha: str | None = None
-                    if evidence is not None:
-                        git_eid = (evidence.metadata or {}).get("git_diff_evidence_id")
-                        if git_eid:
-                            git_ev = load_evidence(conn, int(git_eid))
-                            if git_ev is not None:
-                                git_diff = git_ev.content.decode("utf-8", errors="replace")
-                        # T-103 (#13): carried from session_capture's evidence
-                        # metadata, set once here and reused for every event
-                        # this job produces (all events in a job share one
-                        # capture -> one commit).
-                        head_sha = (evidence.metadata or {}).get("head_sha")
-
-                raw = full_bytes.decode("utf-8", errors="replace")
-                extraction_slice, new_line_count, new_anchor = slice_jsonl_for_extraction(
-                    raw, cursor
-                )
-                transcript = transcript_from_source(
-                    evidence.source_type if evidence is not None else None,
-                    extraction_slice,
-                )
-
-                now = int(time.time() * 1000)
-                session_meta = SessionMetadata(
-                    project_id=project_id,
-                    session_id=job.session_id,
-                    started_at=now,
-                    ended_at=now,
-                    project_root=str(Path(project_path).resolve()),
-                )
-                candidates = extract_session(
-                    transcript, session_meta, git_diff=git_diff, extractor=config.extractor
-                )
-                for event in candidates:
-                    event.evidence_id = job.evidence_id
-                    event.captured_at_sha = head_sha
-
-                with get_connection(db_path) as conn:
-                    ack_stage(conn, job.id, "PARSED", output_ref=f"events:{len(candidates)}")
-                    ack_stage(conn, job.id, "CLASSIFIED", output_ref=f"events:{len(candidates)}")
-                    stats = execute_merge(
-                        conn, job.session_id, candidates,
-                        embed_events=config.embedding_enabled,
-                        use_cross_encoder=config.cross_encoder_supersession,
-                        ground=build_grounding_context(conn, project_id, project_path),
-                    )
-                    ack_stage(conn, job.id, "MERGED", output_ref=json_like_stats(stats))
-                    # Monotonic guard: a retried old job must never rewind the
-                    # cursor below what a newer job already committed (F7).
-                    latest = get_cursor(conn, project_id, job.session_id)
-                    if latest is None or new_line_count >= latest.last_line_count:
-                        save_cursor(conn, project_id, job.session_id, new_line_count,
-                                    new_anchor, last_evidence_id=job.evidence_id)
-                    _update_symbol_graph(conn, project_id, str(project_path),
-                                         git_diff=git_diff, session_id=job.session_id)
-                    ack_stage(conn, job.id, "PROJECTED", output_ref="projection:invalidated")
-                    ack_stage(conn, job.id, "COMPLETED", output_ref="process_jobs")
+                stats = _process_extraction_job(db_path, project_path, config, job, completed_ref="process_jobs")
                 processed += 1
-                _worker_log(project_id, f"{claimant} job={job.id} done: {json_like_stats(stats)}")
-
+                worker_log(f"{claimant} job={job.id} done: {json_like_stats(stats)}")
+            except NewerSchemaError:
+                raise
             except Exception as exc:
-                with get_connection(db_path) as conn:
-                    try:
-                        fail_job(conn, job.id, "EXTRACTOR_BUG", str(exc))
-                    except Exception:
-                        pass
                 failed += 1
-                _worker_log(project_id, f"{claimant} job={job.id} FAILED: {exc}")
-
-            # Heartbeat: refresh lock mtime so a long queue isn't stolen mid-run.
-            try:
-                os.utime(lock_path)
-            except Exception:
-                pass
+                worker_log(f"{claimant} job={job.id} FAILED: {exc}")
 
     finally:
-        try:
-            lock_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        lock.close()
 
     summary = {"processed": processed, "failed": failed, "replayed": replayed, "skipped": False}
-    _worker_log(project_id, f"{claimant} exit: {_json.dumps(summary)}")
+    worker_log(f"{claimant} exit: {_json.dumps(summary)}")
     _log.info("process_jobs.done", extra=summary)
     return summary
 
@@ -597,54 +585,37 @@ def replay_job(
     job_id: int,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Re-run a dead-lettered extraction job using its original raw_evidence.
-
-    Flips the job state via replay_dead_letter, decompresses the original
-    content from raw_evidence, then re-invokes session_end with the same
-    session_id. The existing job row is reused (INSERT OR IGNORE on
-    enqueue_extraction) so it advances queued -> completed in place, or
-    back to dead_lettered if the underlying problem persists.
-    """
-    from cognikernel.storage.evidence import load_evidence, load_full_transcript
-    from cognikernel.storage.jobs import get_job, replay_dead_letter
+    """Run the original evidence and complete its dead-lettered job in place."""
+    from cognikernel.delta.supersede_xenc import set_diagnostics_dir
+    from cognikernel.storage.jobs import ack_stage, get_job, replay_dead_letter
 
     config = config or Config.load(project_path=project_path)
+    set_diagnostics_dir(config.cognikernel_dir)
     project_id = resolve_project_id(project_path, config)
     db_path = get_db_path(config, project_id)
 
-    with get_connection(db_path) as conn:
+    with get_connection(db_path) as conn, conn:
         run_migrations(conn)
+        # Keep the revived job unavailable to the queue worker during replay.
+        conn.execute("BEGIN IMMEDIATE")
         job = get_job(conn, job_id)
         if job.state != "dead_lettered":
             raise ValueError(
                 f"job {job_id} is not dead-lettered (state={job.state!r}); "
-                f"only dead-lettered jobs can be replayed"
+                "only dead-lettered jobs can be replayed"
             )
-        evidence = load_evidence(conn, job.evidence_id)
-        if evidence is None:
+        if conn.execute("SELECT 1 FROM raw_evidence WHERE id=?", (job.evidence_id,)).fetchone() is None:
             raise ValueError(
                 f"evidence_id={job.evidence_id} referenced by job {job_id} "
-                f"is missing from raw_evidence — cannot replay"
+                "is missing from raw_evidence"
             )
-        # I3: reconstruct the full transcript by following the evidence chain.
-        # A delta-stored chunk must be concatenated with its ancestors to
-        # produce the complete JSONL that session_end expects.
-        full_bytes = load_full_transcript(conn, job.evidence_id)
-        replay_dead_letter(conn, job_id)
+        replay_dead_letter(conn, job_id, commit=False)
+        ack_stage(
+            conn, job_id, "OBSERVED", output_ref=f"raw_evidence:{job.evidence_id}",
+            claimant=f"inline-{os.getpid()}", commit=False,
+        )
 
-    raw = full_bytes.decode("utf-8", errors="replace")
-    from cognikernel.extraction.transcript import transcript_from_source
-    transcript = transcript_from_source(evidence.source_type, raw)
-
-    return session_end(
-        project_path=project_path,
-        session_id=job.session_id,
-        transcript=transcript,
-        config=config,
-        evidence_content=raw,
-        evidence_source_type=evidence.source_type,
-        evidence_source_path=evidence.source_path,
-    )
+    return _process_extraction_job(db_path, project_path, config, job, completed_ref="session_end")
 
 
 def get_projection(
@@ -830,165 +801,157 @@ def rebuild_from_raw(
     dry_run: bool = False,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Regenerate derived tables in a sidecar DB from raw_evidence.
+    """Re-extract selected captures into a separate database under current policy.
 
-    Writes to <project_id>.db.rebuild — the source DB is never touched.
-    The sidecar is always recreated from scratch to guarantee determinism.
-
-    The audit invariant: given the same raw_evidence + extractor version,
-    the (event_type, content_hash, payload) set in the sidecar is identical
-    to what the original run produced. Lifecycle metadata (weight,
-    mention_count, archived, superseded_by) is recomputed from the replay
-    order and may differ from live values — see design decision §6.5(c).
+    The source is read-only. A partial rebuild copies older dependencies so
+    the selected captures can be reconstructed, and only extracts captures
+    above the cutoff. Historical evidence is copied with its original IDs.
     """
-    import zlib
+    from tempfile import TemporaryDirectory
 
-    from cognikernel.extraction.pipeline import SessionMetadata, extract_session
-    from cognikernel.delta.merge import execute_merge
+    from cognikernel.delta.supersede_xenc import set_diagnostics_dir
 
     config = config or Config.load(project_path=project_path)
-    from cognikernel.delta.supersede_xenc import set_diagnostics_dir
     set_diagnostics_dir(config.cognikernel_dir)
-    project_id = resolve_project_id(project_path, config)
-    db_path = get_db_path(config, project_id)
+    project_id = resolve_project_id(project_path, config, read_only=True)
+    db_path = config.projects_dir / f"{project_id}.db"
+    sidecar_path = db_path.with_name(db_path.name + ".rebuild")
 
-    with get_connection(db_path) as source_conn:
-        run_migrations(source_conn)
-        evidence_rows = source_conn.execute(
-            """
-            SELECT id, session_id, source_type, source_path, captured_at,
-                   content_sha256, content_encoding, content_blob,
-                   original_size_bytes, stored_size_bytes, metadata
-            FROM raw_evidence
-            WHERE project_id = ? AND id > ?
-            ORDER BY id ASC
-            """,
-            (project_id, since_evidence_id),
-        ).fetchall()
-
-    evidence_count = len(evidence_rows)
-    sidecar_path = db_path.parent / (db_path.name + ".rebuild")
-
-    if dry_run:
-        return {
-            "dry_run": True,
-            "evidence_count": evidence_count,
-            "since_evidence_id": since_evidence_id,
-            "sidecar_path": str(sidecar_path),
-        }
-
-    # Always start from a clean sidecar for determinism.
-    if sidecar_path.exists():
-        sidecar_path.unlink()
-    for _ext in ("-wal", "-shm"):
-        stale = Path(str(sidecar_path) + _ext)
-        if stale.exists():
-            stale.unlink()
-
-    total_extracted = 0
-    total_inserted = 0
-    total_updated = 0
-    sessions_seen: set[str] = set()
-    errors = 0
-
-    # One sidecar connection for the whole run avoids per-row WAL churn.
-    with get_connection(sidecar_path) as sidecar_conn:
-        run_migrations(sidecar_conn)
-        sidecar_conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('rebuild_source', ?)",
-            (str(db_path),),
-        )
-        sidecar_conn.commit()
-
-        for row in evidence_rows:
-            evidence_id = row["id"]
-            session_id = row["session_id"]
-            source_type = row["source_type"]
-
-            # Copy evidence row into sidecar (preserving original id for FK integrity).
-            sidecar_conn.execute(
-                """
-                INSERT OR IGNORE INTO raw_evidence
-                    (id, project_id, session_id, source_type, source_path, captured_at,
-                     content_sha256, content_encoding, content_blob,
-                     original_size_bytes, stored_size_bytes, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    evidence_id,
-                    project_id,
-                    session_id,
-                    source_type,
-                    row["source_path"],
-                    row["captured_at"],
-                    row["content_sha256"],
-                    row["content_encoding"],
-                    row["content_blob"],
-                    row["original_size_bytes"],
-                    row["stored_size_bytes"],
-                    row["metadata"],
-                ),
-            )
-            sidecar_conn.commit()
-
-            raw = zlib.decompress(row["content_blob"]).decode("utf-8")
-            from cognikernel.extraction.transcript import transcript_from_source
-            transcript = transcript_from_source(source_type, raw)
-
-            now = int(time.time() * 1000)
-            session_meta = SessionMetadata(
-                project_id=project_id,
-                session_id=session_id,
-                started_at=now,
-                ended_at=now,
-                project_root=str(Path(project_path).resolve()),
-            )
-
-            try:
-                candidates = extract_session(
-                    transcript, session_meta, extractor=config.extractor
-                )
-                for event in candidates:
-                    event.evidence_id = evidence_id
-                stats = execute_merge(
-                    sidecar_conn, session_id, candidates,
-                    embed_events=config.embedding_enabled,
-                    use_cross_encoder=config.cross_encoder_supersession,
-                    ground=build_grounding_context(
-                        sidecar_conn, project_id, project_path
-                    ),
-                )
-                _update_symbol_graph(sidecar_conn, project_id, str(project_path), git_diff=None, session_id=session_id)
-                total_extracted += len(candidates)
-                total_inserted += stats.get("inserted", 0)
-                total_updated += stats.get("updated", 0)
-                sessions_seen.add(session_id)
-            except Exception as exc:
-                _log.warning(
-                    "rebuild.evidence_failed",
-                    extra={"evidence_id": evidence_id, "error": str(exc)},
-                )
-                errors += 1
-
-    _log.info(
-        "rebuild.done",
-        extra={
-            "project_id": project_id,
-            "evidence_count": evidence_count,
-            "sessions_processed": len(sessions_seen),
-            "errors": errors,
-        },
-    )
-    return {
+    evidence_count, rows, selected_ids = _read_rebuild_evidence(db_path, project_id, since_evidence_id, dry_run)
+    summary = {
         "sidecar_path": str(sidecar_path),
         "evidence_count": evidence_count,
+        "since_evidence_id": since_evidence_id,
+    }
+    if dry_run:
+        return {"dry_run": True, **summary}
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    total_extracted = total_inserted = total_updated = errors = 0
+    sessions_seen: set[str] = set()
+
+    with TemporaryDirectory(dir=db_path.parent, prefix=".rebuild-") as staging_dir:
+        staged_path = Path(staging_dir) / sidecar_path.name
+        with get_connection(staged_path) as conn:
+            run_migrations(conn)
+            with conn:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('rebuild_source', ?)",
+                    (str(db_path),),
+                )
+                conn.executemany(
+                    """
+                    INSERT INTO raw_evidence
+                        (id, project_id, session_id, source_type, source_path, captured_at,
+                         content_sha256, content_encoding, content_blob,
+                         original_size_bytes, stored_size_bytes, metadata,
+                         llm_extractor_version, prev_evidence_id)
+                    VALUES (:id, :project_id, :session_id, :source_type, :source_path, :captured_at,
+                            :content_sha256, :content_encoding, :content_blob,
+                            :original_size_bytes, :stored_size_bytes, :metadata,
+                            :llm_extractor_version, :prev_evidence_id)
+                    """,
+                    rows.values(),
+                )
+
+            for evidence_id in selected_ids:
+                row = rows[evidence_id]
+                if row["source_type"] in {"git_diff", "tool_payload"}:
+                    continue
+                session_id = row["session_id"]
+                try:
+                    extracted = _extract_evidence(conn, evidence_id, project_path, config)
+                    stats = _merge_extracted_evidence(
+                        conn, extracted, project_path, config, project_id=project_id, session_id=session_id,
+                    )
+                    _update_symbol_graph(
+                        conn, project_id, str(project_path), extracted.git_diff, session_id=session_id,
+                    )
+                    total_extracted += len(extracted.candidates)
+                    total_inserted += stats.get("inserted", 0)
+                    total_updated += stats.get("updated", 0)
+                    sessions_seen.add(session_id)
+                except Exception as exc:
+                    _log.warning("rebuild.evidence_failed: evidence %s: %s", evidence_id, exc)
+                    errors += 1
+
+            # Publish a self-contained database with all WAL changes applied.
+            conn.execute("PRAGMA journal_mode=DELETE")
+
+        if any(sidecar_path.with_name(sidecar_path.name + suffix).exists() for suffix in ("-wal", "-shm")):
+            raise RuntimeError(f"Close existing connections to the rebuild sidecar before replacing {sidecar_path}")
+        staged_path.replace(sidecar_path)
+
+    result = {
+        **summary,
+        "dependency_count": len(rows) - evidence_count,
         "sessions_processed": len(sessions_seen),
         "total_extracted": total_extracted,
         "total_inserted": total_inserted,
         "total_updated": total_updated,
         "errors": errors,
-        "since_evidence_id": since_evidence_id,
     }
+    _log.info("rebuild.done", extra={"project_id": project_id, **result})
+    return result
+
+
+def _read_rebuild_evidence(
+    db_path: Path,
+    project_id: str,
+    since_evidence_id: int,
+    dry_run: bool,
+) -> tuple[int, dict[int, dict[str, Any]], list[int]]:
+    import json
+
+    if not db_path.is_file():
+        return 0, {}, []
+
+    with get_readonly_connection(db_path) as conn:
+        conn.execute("BEGIN")  # All selected rows and dependencies share a snapshot.
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_evidence'").fetchone():
+            return 0, {}, []
+        if dry_run:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM raw_evidence WHERE project_id=? AND id>?",
+                (project_id, since_evidence_id),
+            ).fetchone()[0]
+            return count, {}, []
+
+        rows = {
+            row["id"]: dict(row)
+            for row in conn.execute(
+                "SELECT * FROM raw_evidence WHERE project_id=? AND id>? ORDER BY id",
+                (project_id, since_evidence_id),
+            )
+        }
+        selected_ids = list(rows)
+        pending = list(rows.values())
+        checked_ids = set(rows)
+        while pending:
+            row = pending.pop()
+            # Legacy stores can predate either column.
+            row.setdefault("prev_evidence_id", None)
+            row.setdefault("llm_extractor_version", "")
+            git_id = None
+            try:
+                metadata = json.loads(row["metadata"])
+                if isinstance(metadata, dict) and metadata.get("git_diff_evidence_id") is not None:
+                    git_id = int(metadata["git_diff_evidence_id"])
+            except (ValueError, TypeError, OverflowError):
+                pass  # The extraction pass reports invalid records by evidence ID.
+            for dependency_id in (row["prev_evidence_id"], git_id):
+                if dependency_id is None or dependency_id in checked_ids:
+                    continue
+                checked_ids.add(dependency_id)
+                dependency = conn.execute(
+                    "SELECT * FROM raw_evidence WHERE project_id=? AND id=?",
+                    (project_id, dependency_id),
+                ).fetchone()
+                if dependency is not None:
+                    rows[dependency_id] = dict(dependency)
+                    pending.append(rows[dependency_id])
+
+    return len(selected_ids), rows, selected_ids
 
 
 def _update_symbol_graph(

@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 
@@ -21,6 +23,8 @@ NON_RETRYABLE_FAILURE_CLASSES = frozenset({
 })
 
 WORKER_STALE_AFTER_MS = 10 * 60 * 1000
+# Only process_jobs uses this prefix, while holding the project's drain lock.
+DRAIN_CLAIMANT_PREFIX = "drain-"
 
 # States from which no further transition is legal except via the explicit
 # replay_dead_letter() escape hatch. Plan §6.2 invariant: "State transitions
@@ -65,7 +69,10 @@ def enqueue_extraction(
     max_attempts: int = 3,
     soft_timeout_ms: int = 60_000,
     hard_timeout_ms: int = 120_000,
+    *,
+    commit: bool = True,
 ) -> int:
+    """Enqueue once per job key. Pass commit=False to commit with its evidence."""
     now = _now_ms()
     trace = trace_id or str(uuid.uuid7() if hasattr(uuid, "uuid7") else uuid.uuid4())
     conn.execute(
@@ -89,7 +96,6 @@ def enqueue_extraction(
             now,
         ),
     )
-    conn.commit()
     row = conn.execute(
         """
         SELECT id FROM extraction_jobs
@@ -97,6 +103,8 @@ def enqueue_extraction(
         """,
         (project_id, session_id, evidence_id, job_category),
     ).fetchone()
+    if commit:
+        conn.commit()
     return row["id"]
 
 
@@ -105,6 +113,8 @@ def claim_next_job(
     job_category: str,
     claimant: str,
     now_ms: int | None = None,
+    *,
+    project_id: str | None = None,
 ) -> ExtractionJob | None:
     """Claim the oldest queued job for `job_category`. Returns None if none available.
 
@@ -119,10 +129,11 @@ def claim_next_job(
             SELECT * FROM extraction_jobs
             WHERE job_category = ?
               AND state IN ('queued', 'retryable_failure')
+              AND (? IS NULL OR project_id=?)
             ORDER BY updated_at ASC, id ASC
             LIMIT 1
             """,
-            (job_category,),
+            (job_category, project_id, project_id),
         ).fetchone()
         if row is None:
             return None
@@ -146,10 +157,13 @@ def ack_stage(
     stage: str,
     output_ref: str | None = None,
     now_ms: int | None = None,
+    *,
+    claimant: str | None = None,
+    commit: bool = True,
 ) -> None:
     now = now_ms if now_ms is not None else _now_ms()
     state = "completed" if stage == "COMPLETED" else "running"
-    with conn:
+    with conn if commit else nullcontext():
         row = conn.execute(
             "SELECT state FROM extraction_jobs WHERE id=?",
             (job_id,),
@@ -173,10 +187,12 @@ def ack_stage(
         conn.execute(
             """
             UPDATE extraction_jobs
-            SET stage=?, state=?, updated_at=?
+            SET stage=?, state=?, updated_at=?,
+                claimed_by=COALESCE(?, claimed_by),
+                claimed_at=CASE WHEN ? IS NULL THEN claimed_at ELSE ? END
             WHERE id=?
             """,
-            (stage, state, now, job_id),
+            (stage, state, now, claimant, claimant, now, job_id),
         )
 
 
@@ -219,71 +235,116 @@ def fail_job(
     conn.commit()
 
 
+def job_recovery_state(
+    row: sqlite3.Row,
+    pid_alive: Callable[[int], bool] | None,
+    cutoff: int | None,
+    *,
+    owns_drain: bool = False,
+) -> str | None:
+    """Choose the recovery state based on the evidence of ownership."""
+    state = row["state"]
+    if state not in ("claimed", "running"):
+        return None
+    claimant = row["claimed_by"] or ""
+    if claimant.startswith(DRAIN_CLAIMANT_PREFIX):
+        # Holding the drain lock proves every existing drain claim is abandoned.
+        return "queued" if owns_drain else None
+
+    prefix, _, pid_text = claimant.partition("-")
+    if prefix in ("worker", "inline"):
+        try:
+            pid = int(pid_text)
+        except ValueError:
+            pid = 0
+        if 0 < pid <= 0x7FFFFFFF:
+            return "queued" if pid_alive is not None and not pid_alive(pid) else None
+
+    updated = row["claimed_at"] if state == "claimed" else row["updated_at"]
+    if cutoff is None or updated is None or updated >= cutoff:
+        return None
+    return "queued" if state == "claimed" else "dead_lettered"
+
+
+def _recover_jobs(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+    now: int,
+    cutoff: int | None,
+    pid_alive: Callable[[int], bool] | None = None,
+    *,
+    owns_drain: bool = False,
+) -> int:
+    updates = []
+    for row in rows:
+        state = job_recovery_state(row, pid_alive, cutoff, owns_drain=owns_drain)
+        if state is not None:
+            updates.append((
+                state, now, state, state, row["id"], row["state"],
+                row["claimed_by"], row["claimed_at"], row["updated_at"],
+            ))
+    if not updates:
+        return 0
+    with conn:
+        result = conn.executemany(
+            """
+            UPDATE extraction_jobs
+            SET state=?, claimed_by=NULL, claimed_at=NULL, updated_at=?,
+                failure_class=CASE WHEN ?='dead_lettered' THEN 'TIMEOUT' ELSE failure_class END,
+                last_error=CASE WHEN ?='dead_lettered'
+                           THEN 'running job exceeded the recovery grace period without a known owner'
+                           ELSE last_error END
+            WHERE id=? AND state=? AND claimed_by IS ? AND claimed_at IS ? AND updated_at=?
+            """,
+            updates,
+        )
+    return result.rowcount
+
+
 def reclaim_stale_jobs(
     conn: sqlite3.Connection,
     stale_after_ms: int,
     now_ms: int | None = None,
 ) -> int:
+    """Requeue old claims whose owner cannot be identified."""
     now = now_ms if now_ms is not None else _now_ms()
     cutoff = now - stale_after_ms
-    result = conn.execute(
+    rows = conn.execute(
         """
-        UPDATE extraction_jobs
-        SET state='queued', claimed_by=NULL, claimed_at=NULL, updated_at=?
-        WHERE state='claimed'
-          AND claimed_at IS NOT NULL
-          AND claimed_at < ?
+        SELECT id, state, claimed_by, claimed_at, updated_at
+        FROM extraction_jobs WHERE state='claimed' AND claimed_at < ?
         """,
-        (now, cutoff),
-    )
-    conn.commit()
-    return result.rowcount
+        (cutoff,),
+    ).fetchall()
+    return _recover_jobs(conn, rows, now, cutoff)
 
 
 def recover_orphaned_jobs(
     conn: sqlite3.Connection,
-    pid_alive,
+    pid_alive: Callable[[int], bool],
+    *,
+    project_id: str | None = None,
+    owns_drain: bool = False,
+    stale_after_ms: int | None = None,
 ) -> int:
-    """Immediately recover claimed/running jobs whose claimant process is dead.
+    """Recover abandoned jobs. Only the lock holder can recover drain claims.
 
-    Interrupted workers can leave jobs claimed/running with a dead claimant pid.
-    Time-graced recovery (recover_stuck_running_jobs, 10 min) delays recovery
-    when PID liveness is unavailable. The
-    claimant string is "worker-{pid}", so pid liveness gives definitive,
-    grace-free orphan detection. Jobs with no parseable claimant fall back to
-    the time-graced paths.
-
-    `pid_alive` is injected (callable pid->bool) to keep this module free of
-    platform-specific process probing. Returns number of jobs recovered.
+    Legacy worker claims and inline extractions use process liveness. If a
+    grace period is supplied, unidentified older claims also become eligible.
     """
-    recovered = 0
-    rows = conn.execute(
-        "SELECT id, state, claimed_by FROM extraction_jobs "
-        "WHERE state IN ('claimed','running') AND claimed_by IS NOT NULL"
-    ).fetchall()
+    if owns_drain and project_id is None:
+        raise ValueError("Drain recovery requires a project ID")
     now = _now_ms()
-    for row in rows:
-        claimant = row["claimed_by"] or ""
-        if not claimant.startswith("worker-"):
-            continue
-        try:
-            pid = int(claimant.split("-", 1)[1])
-        except (ValueError, IndexError):
-            continue
-        if pid_alive(pid):
-            continue
-        conn.execute(
-            """
-            UPDATE extraction_jobs
-            SET state='queued', claimed_by=NULL, claimed_at=NULL, updated_at=?
-            WHERE id=? AND state IN ('claimed','running')
-            """,
-            (now, row["id"]),
-        )
-        recovered += 1
-    if recovered:
-        conn.commit()
-    return recovered
+    cutoff = now - stale_after_ms if stale_after_ms is not None else None
+    sql = """
+        SELECT id, state, claimed_by, claimed_at, updated_at FROM extraction_jobs
+        WHERE state IN ('claimed','running')
+    """
+    if project_id is not None:
+        rows = conn.execute(sql + " AND project_id=?", (project_id,)).fetchall()
+    else:
+        rows = conn.execute(sql).fetchall()
+    return _recover_jobs(conn, rows, now, cutoff, pid_alive, owns_drain=owns_drain)
 
 
 def recover_stuck_running_jobs(
@@ -291,35 +352,20 @@ def recover_stuck_running_jobs(
     stale_after_ms: int = 5 * 60 * 1000,
     now_ms: int | None = None,
 ) -> int:
-    """Transition stuck `running` jobs to `dead_lettered` so replay can recover them.
-
-    A `running` job that hasn't been updated in `stale_after_ms` milliseconds was
-    almost certainly killed mid-execution (Stop hook subprocess torn down when the
-    session ended). Its raw_evidence is intact; it just needs a merge replay.
-    Moving it to `dead_lettered` makes it eligible for `replay_dead_letter`.
-
-    Default grace period: 5 minutes. Call at session_end / SessionStart to surface
-    stuck jobs from prior runs before the next extraction starts.
-    """
+    """Dead-letter old running jobs whose owner cannot be identified."""
     now = now_ms if now_ms is not None else _now_ms()
     cutoff = now - stale_after_ms
-    result = conn.execute(
+    rows = conn.execute(
         """
-        UPDATE extraction_jobs
-        SET state='dead_lettered',
-            failure_class='TIMEOUT',
-            last_error='subprocess killed mid-execution; recovered by recover_stuck_running_jobs',
-            updated_at=?
-        WHERE state='running'
-          AND updated_at < ?
+        SELECT id, state, claimed_by, claimed_at, updated_at
+        FROM extraction_jobs WHERE state='running' AND updated_at < ?
         """,
-        (now, cutoff),
-    )
-    conn.commit()
-    return result.rowcount
+        (cutoff,),
+    ).fetchall()
+    return _recover_jobs(conn, rows, now, cutoff)
 
 
-def replay_dead_letter(conn: sqlite3.Connection, job_id: int) -> int:
+def replay_dead_letter(conn: sqlite3.Connection, job_id: int, *, commit: bool = True) -> int:
     conn.execute(
         """
         UPDATE extraction_jobs
@@ -329,7 +375,8 @@ def replay_dead_letter(conn: sqlite3.Connection, job_id: int) -> int:
         """,
         (_now_ms(), job_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return job_id
 
 

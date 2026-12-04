@@ -7,9 +7,13 @@ everything else (tool calls, thinking, metadata, file snapshots) is noise.
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Iterable, Iterator
+from typing import Any
 
 
 _ROLE_HEADER = {"user": "User", "assistant": "Assistant"}
+_log = logging.getLogger(__name__)
 
 
 def turns_to_transcript(turns: list[tuple[str, str]]) -> str:
@@ -34,26 +38,22 @@ def jsonl_to_turns(jsonl_text: str) -> list[tuple[str, str]]:
     """
     turns: list[tuple[str, str]] = []
 
-    for raw_line in jsonl_text.splitlines():
-        raw_line = raw_line.strip()
-        if not raw_line:
-            continue
-        try:
-            obj = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-
+    for obj in iter_jsonl_objects(jsonl_text.splitlines()):
         msg_type = obj.get("type")
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
 
         if msg_type == "user":
             if obj.get("isMeta"):
                 continue
-            text = _user_text(obj)
+            text = content.strip() if isinstance(content, str) else _join_text_blocks(content)
             if text:
                 turns.append(("user", text))
 
         elif msg_type == "assistant":
-            text = _assistant_text(obj)
+            text = _join_text_blocks(content)
             if text:
                 turns.append(("assistant", text))
 
@@ -62,27 +62,32 @@ def jsonl_to_turns(jsonl_text: str) -> list[tuple[str, str]]:
 
 # ── internals ────────────────────────────────────────────────────────────────
 
-def _user_text(obj: dict) -> str:
-    content = obj.get("message", {}).get("content", "")
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        return _join_text_blocks(content)
-    return ""
+def iter_jsonl_objects(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    """Yield object records and log one count for skipped non-object lines."""
+    skipped = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            skipped += 1
+            continue
+        if isinstance(record, dict):
+            yield record
+        else:
+            skipped += 1
+    if skipped:
+        _log.debug("Skipped %d malformed or non-object JSONL records", skipped)
 
 
-def _assistant_text(obj: dict) -> str:
-    content = obj.get("message", {}).get("content", [])
-    if not isinstance(content, list):
+def _join_text_blocks(blocks: object) -> str:
+    if not isinstance(blocks, list):
         return ""
-    return _join_text_blocks(content)
-
-
-def _join_text_blocks(blocks: list) -> str:
     parts: list[str] = []
     for block in blocks:
         if isinstance(block, dict) and block.get("type") == "text":
-            t = block.get("text", "").strip()
-            if t:
-                parts.append(t)
+            text = block.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text.strip())
     return "\n".join(parts)

@@ -3,12 +3,12 @@ from __future__ import annotations
 import logging
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 _log = logging.getLogger("cognikernel.config")
 
-EXPECTED_SCHEMA_VERSION: int = 22
+EXPECTED_SCHEMA_VERSION: int = 27
 EXPECTED_PROJECTION_VERSION: int = 1
 
 VALID_HOOK_POLICIES = frozenset({"advisory", "strict"})
@@ -93,6 +93,7 @@ class Config:
     # so this concentrates value rather than dropping content blindly. Non-skeleton
     # sections measure ~600 tok, so 600 + 600 leaves headroom under the 1500 ceiling.
     skeleton_budget: int = 600
+    # Compatibility setting. SQLite's diagnostic currently uses a fixed threshold.
     wal_warning_threshold_bytes: int = 100 * 1024 * 1024
     grep_cache_enabled: bool = False
     ckl_mode: bool = False
@@ -119,6 +120,7 @@ class Config:
     # (cosine when warm, Jaccard when cold) and silenced CK-1 entirely — replaced
     # by the rank-based dual-evidence gate (ck1_* fields below). Parsed and
     # ignored so existing config.toml files keep loading.
+    # Compatibility setting. Query injection uses its per-axis similarity gates.
     query_injection_threshold: float = 0.75
     # Hard token ceiling for the per-turn snippet (excluding overhead).
     query_injection_max_tokens: int = 200
@@ -171,6 +173,7 @@ class Config:
     # fail-open: with the flag off or the ONNX model absent, supersession degrades to
     # the gated lexical (+optional cosine) baseline. Precision-safe by construction.
     cross_encoder_supersession: bool = False
+    merge_diagnostics: bool = False
 
     # Selects the Stage-2 extraction backend (see VALID_EXTRACTORS). Default
     # `legacy` (the deterministic keyword pipeline) so existing projects are
@@ -227,10 +230,11 @@ class Config:
           2. `~/.cognikernel/config.toml`  (the global file, or `config_path` if provided)
           3. Built-in defaults
 
-        Each layer is read independently and merged via dataclasses.replace so
-        per-project overrides only need to specify the keys that differ.
+        Each layer overrides only the keys it specifies, including individual
+        section budgets.
 
-        The COGNIKERNEL_DIR env var short-circuits everything for test/CI use.
+        COGNIKERNEL_DIR replaces the global config layer. Project settings
+        still apply.
 
         FAIL-OPEN, per key: an invalid value (bad type, unknown hook_policy /
         extractor, malformed TOML) degrades to the layer below / the built-in
@@ -249,24 +253,23 @@ class Config:
         if config_path is None:
             config_path = Path.home() / ".cognikernel" / "config.toml"
 
-        # Layer 2 — global config.
-        if env_dir:
-            base = cls(cognikernel_dir=Path(env_dir))
-        elif config_path.exists():
-            base = cls(**cls._read_toml_kwargs(config_path, issues))
-        else:
-            base = cls()
+        def overlay(base: Config, path: Path) -> Config:
+            values = cls._read_toml_kwargs(path, issues)
+            if "section_budgets" in values:
+                values["section_budgets"] = replace(
+                    base.section_budgets, **values["section_budgets"]
+                )
+            return replace(base, **values)
+
+        base = cls(cognikernel_dir=Path(env_dir)) if env_dir else cls()
+        if not env_dir and config_path.exists():
+            base = overlay(base, config_path)
 
         # Layer 1 — project-local overlay (if any).
         if project_path is not None:
             project_cfg_path = Path(project_path) / ".cognikernel" / "config.toml"
             if project_cfg_path.exists():
-                project_kwargs = cls._read_toml_kwargs(project_cfg_path, issues)
-                # Replace only the fields the project file specifies.
-                # cognikernel_dir override from COGNIKERNEL_DIR is preserved unless the
-                # project config explicitly sets a different cognikernel_dir.
-                from dataclasses import replace
-                base = replace(base, **project_kwargs)
+                base = overlay(base, project_cfg_path)
 
         return base, issues
 
@@ -292,13 +295,37 @@ class Config:
 
         kwargs: dict = {}
 
+        def _invalid(key: str, value, exc: Exception) -> None:
+            _note(f"{config_path}: invalid {key} = {value!r} ({exc}) — using lower-precedence value")
+
         def _take(key: str, convert, dest: str | None = None) -> None:
             if key not in data:
                 return
             try:
                 kwargs[dest or key] = convert(data[key])
             except Exception as exc:
-                _note(f"{config_path}: invalid {key} = {data[key]!r} ({exc}) — using default")
+                _invalid(key, data[key], exc)
+
+        def _parse_bool(value) -> bool:
+            if type(value) is not bool:
+                raise ValueError("expected a TOML boolean (true or false)")
+            return value
+
+        def _parse_int(value) -> int:
+            if type(value) is not int:
+                raise ValueError("expected a TOML integer")
+            return value
+
+        def _parse_nonnegative_int(value) -> int:
+            number = _parse_int(value)
+            if number < 0:
+                raise ValueError("expected a nonnegative integer")
+            return number
+
+        def _parse_identity(value) -> str | None:
+            if not isinstance(value, str):
+                raise ValueError("expected a string")
+            return value.strip() or None
 
         def _parse_hook_policy(v) -> str:
             policy = str(v)
@@ -325,46 +352,41 @@ class Config:
                 )
             return extractor
 
-        def _parse_section_budgets(v) -> SectionBudgets:
+        def _parse_section_budgets(v) -> dict[str, int]:
             if not isinstance(v, dict):
                 raise ValueError("section_budgets must be a table")
-            return SectionBudgets(
-                **{k: int(x) for k, x in v.items() if k in SectionBudgets.__dataclass_fields__}
-            )
+            budgets = {}
+            for key, value in v.items():
+                if key in SectionBudgets.__dataclass_fields__:
+                    try:
+                        budgets[key] = _parse_nonnegative_int(value)
+                    except ValueError as exc:
+                        _invalid(f"section_budgets.{key}", value, exc)
+            return budgets
 
         _take("cognikernel_dir", Path)
-        _take("token_budget", int)
-        _take("skeleton_budget", int)
-        _take("wal_warning_threshold_mb", lambda v: int(v) * 1024 * 1024,
+        _take("wal_warning_threshold_mb", lambda v: _parse_nonnegative_int(v) * 1024 * 1024,
               dest="wal_warning_threshold_bytes")
-        _take("grep_cache_enabled", bool)
-        _take("ckl_mode", bool)
-        _take("ckl_v2", bool)
         _take("hook_policy", _parse_hook_policy)
         _take("tool_guidance", _parse_tool_guidance)
-        _take("read_cache_ttl_hours", int)
-        _take("deny_retry_window_seconds", int)
-        _take("embedding_enabled", bool)
-        _take("cross_encoder_supersession", bool)
         _take("extractor", _parse_extractor)
-        _take("query_time_injection", bool)
         _take("query_injection_threshold", float)
-        _take("query_injection_max_tokens", int)
-        for _ck1_key in ("ck1_dense_rank_max", "ck1_bm25_rank_max",
-                         "ck1_min_term_overlap", "ck1_dual_anchor_terms",
-                         "ck1_max_events"):
-            _take(_ck1_key, int)
-        _take("pretool_prohibition_surface_enabled", bool)
-        for _pt_key in ("pretool_bm25_rank_max", "pretool_min_term_overlap",
-                        "pretool_max_surface", "pretool_pool_size"):
-            _take(_pt_key, int)
-        _take("capture_subagents", bool)
-        # Sprint L keys — documented on the dataclass but previously never parsed,
-        # so codex_home / the scan window could not actually be configured.
-        _take("codex_sync_enabled", bool)
+        for key in (
+            "grep_cache_enabled", "ckl_mode", "ckl_v2", "embedding_enabled",
+            "cross_encoder_supersession", "merge_diagnostics", "query_time_injection",
+            "pretool_prohibition_surface_enabled", "capture_subagents", "codex_sync_enabled",
+        ):
+            _take(key, _parse_bool)
+        for key in (
+            "token_budget", "skeleton_budget", "read_cache_ttl_hours", "deny_retry_window_seconds",
+            "query_injection_max_tokens", "ck1_dense_rank_max", "ck1_bm25_rank_max",
+            "ck1_min_term_overlap", "ck1_dual_anchor_terms", "ck1_max_events",
+            "pretool_bm25_rank_max", "pretool_min_term_overlap", "pretool_max_surface", "pretool_pool_size",
+        ):
+            _take(key, _parse_nonnegative_int)
         _take("codex_home", Path)
-        _take("codex_scan_window_days", int)
-        _take("project_identity", lambda v: str(v).strip() or None)
+        _take("codex_scan_window_days", _parse_int)  # Nonpositive values request a full scan.
+        _take("project_identity", _parse_identity)
         _take("section_budgets", _parse_section_budgets)
 
         return kwargs

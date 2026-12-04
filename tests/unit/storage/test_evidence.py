@@ -33,7 +33,7 @@ def test_store_evidence_compresses_and_round_trips(conn: sqlite3.Connection) -> 
     assert loaded.source_path == "/tmp/sess1.txt"
 
 
-def test_store_evidence_dedupes_by_project_and_hash(conn: sqlite3.Connection) -> None:
+def test_store_evidence_dedupes_within_the_same_occurrence(conn: sqlite3.Connection) -> None:
     payload = b"same transcript bytes"
 
     first = store_evidence(conn, "proj1", "sess1", "transcript", payload)
@@ -44,6 +44,20 @@ def test_store_evidence_dedupes_by_project_and_hash(conn: sqlite3.Connection) ->
     assert other_project != first
     count = conn.execute("SELECT COUNT(*) FROM raw_evidence").fetchone()[0]
     assert count == 2
+
+
+def test_equal_bytes_remain_distinct_by_source_and_chain_position(conn: sqlite3.Connection) -> None:
+    from cognikernel.storage.evidence import load_full_transcript
+
+    content = b"same line\n"
+    first = store_evidence(conn, "p", "s", "transcript", content)
+    second = store_evidence(conn, "p", "s", "transcript", content, prev_evidence_id=first)
+    third = store_evidence(conn, "p", "s", "transcript", content, prev_evidence_id=second)
+    diff = store_evidence(conn, "p", "s", "git_diff", content)
+
+    assert len({first, second, third, diff}) == 4
+    assert store_evidence(conn, "p", "s", "transcript", content, prev_evidence_id=first) == second
+    assert load_full_transcript(conn, third) == content * 3
 
 
 def test_insert_event_records_evidence_id(conn: sqlite3.Connection) -> None:

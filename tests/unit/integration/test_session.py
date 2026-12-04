@@ -55,6 +55,21 @@ class TestInitProject:
         init_project(project_path, config=cfg)
         init_project(project_path, config=cfg)  # must not raise
 
+    def test_registration_records_the_path_that_owns_the_store(self, project_path: Path, cfg: Config) -> None:
+        from cognikernel.storage.connection import resolve_project_id
+
+        (project_path / ".git").mkdir()
+        project = project_path / "independent"
+        (project / "src").mkdir(parents=True)
+        project_id = init_project(project, cfg)
+        assert project_id == hash_project_path(project)
+        with get_connection(get_db_path(cfg, project_id)) as conn:
+            assert conn.execute("SELECT value FROM meta WHERE key='project_path'").fetchone()[0] == str(project)
+
+        root_id = init_project(project_path, cfg)
+        assert root_id == hash_project_path(project_path)
+        assert resolve_project_id(project / "src", cfg) == project_id
+
     def test_same_path_always_same_project_id(self, project_path: Path, cfg: Config) -> None:
         id1 = init_project(project_path, config=cfg)
         id2 = init_project(project_path, config=cfg)

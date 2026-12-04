@@ -20,10 +20,11 @@ competitive — both produce events into the same pipeline.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from cognikernel.extraction.authority import default_authority_for_role
+from cognikernel.extraction.hashing import compute_content_hash
 from cognikernel.extraction.tokenize import Sentence
 from cognikernel.storage.events import Event
 
@@ -178,6 +179,25 @@ _RE_CONFIG_LINE = re.compile(
     re.IGNORECASE,
 )
 
+_URL_PREFIX_PATTERN = Pattern(
+    pattern_id="URL_PREFIX",
+    regex=_RE_URL_PREFIX,
+    event_type="CONSTRAINT_SOFT",
+    base_confidence=0.7,
+    role_filter=("user", "assistant"),
+    shape_guard=_not_a_question,
+)
+
+# The sentence splitter joins a standalone table's lines with spaces.
+_CONVENTION_TABLE_HEADER = re.compile(
+    r"^\|\s*Convention\s*\|\s*Decision\s*\|\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s+",
+    re.IGNORECASE,
+)
+_TABLE_ROW = re.compile(r"\|([^|]*)\|([^|]*)\|\s*")
+_PREFIX_LABELS = frozenset({"prefix", "api prefix", "url prefix", "route prefix"})
+_VERSIONED_API_PREFIX = re.compile(r"(?P<quote>`?)(?P<path>/api/v[0-9]+/?)(?P=quote)")
+_EXAMPLE_CONTEXT = re.compile(r"\b(?:examples?|sample|illustrative|hypothetical|proposed|options?)\b", re.I)
+
 
 PATTERNS: tuple[Pattern, ...] = (
     Pattern(
@@ -221,14 +241,7 @@ PATTERNS: tuple[Pattern, ...] = (
         shape_guard=_starts_with_only,
     ),
     # F6: declarative convention/config facts (stated by user or assistant).
-    Pattern(
-        pattern_id="URL_PREFIX",
-        regex=_RE_URL_PREFIX,
-        event_type="CONSTRAINT_SOFT",
-        base_confidence=0.7,
-        role_filter=("user", "assistant"),
-        shape_guard=_not_a_question,
-    ),
+    _URL_PREFIX_PATTERN,
     Pattern(
         pattern_id="URL_PREFIX_REV",
         regex=_RE_URL_PREFIX_REV,
@@ -257,6 +270,62 @@ PATTERNS: tuple[Pattern, ...] = (
 
 
 # ── scanner ──────────────────────────────────────────────────────────────────
+
+
+def extract_table_prefixes(sentences: list[Sentence], project_id: str, session_id: str) -> list[Event]:
+    """Keep a versioned API prefix from a declarative convention table."""
+    events: dict[str, Event] = {}
+    role = None
+    unfinished_fence = False
+    for index, sentence in enumerate(sentences):
+        if sentence.role != role:
+            role = sentence.role
+            unfinished_fence = False
+        if sentence.is_code_block:
+            continue
+        # An unmatched fence is emitted as prose by the tokenizer.
+        if sentence.text.count("```") % 2:
+            unfinished_fence = not unfinished_fence
+        if unfinished_fence:
+            continue
+        header = _CONVENTION_TABLE_HEADER.match(sentence.text)
+        if not header:
+            continue
+        if index:
+            preceding = sentences[index - 1]
+            if (
+                preceding.role == role
+                and not preceding.is_code_block
+                and _EXAMPLE_CONTEXT.search(preceding.text)
+            ):
+                continue
+        position = header.end()
+        values = []
+        while row := _TABLE_ROW.match(sentence.text, position):
+            label, value = row.groups()
+            if label.strip().casefold() in _PREFIX_LABELS:
+                values.append(value.strip())
+            position = row.end()
+        if position != len(sentence.text) or len(values) != 1:
+            continue
+        match = _VERSIONED_API_PREFIX.fullmatch(values[0])
+        if not match:
+            continue
+        prefix = match["path"]
+        description = f"URL prefix: {prefix}"
+        event = _build_event(
+            pattern=_URL_PREFIX_PATTERN,
+            sentence=replace(sentence, text=description),
+            sentence_index=index,
+            subject=prefix,
+            project_id=project_id,
+            session_id=session_id,
+        )
+        event.payload["provenance"] = "decision_table"
+        event.content_hash = compute_content_hash(event.event_type, description)
+        if prefix not in events or role == "user":
+            events[prefix] = event
+    return list(events.values())
 
 
 def scan_patterns(

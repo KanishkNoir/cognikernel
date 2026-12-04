@@ -299,7 +299,7 @@ def _queue_needs_processing(
     import time
 
     from cognikernel.integration.session import _pid_alive
-    from cognikernel.storage.jobs import WORKER_STALE_AFTER_MS
+    from cognikernel.storage.jobs import WORKER_STALE_AFTER_MS, job_recovery_state
 
     now = now_ms if now_ms is not None else int(time.time() * 1000)
     cutoff = now - WORKER_STALE_AFTER_MS
@@ -320,20 +320,10 @@ def _queue_needs_processing(
             return True
         if row["state"] == "dead_lettered" and row["failure_class"] == "TIMEOUT":
             return True
-        if row["state"] == "claimed" and row["claimed_at"] is not None:
-            if row["claimed_at"] < cutoff:
-                return True
-        if row["state"] == "running" and row["updated_at"] < cutoff:
+        # The poll only detects work. process_jobs must acquire the lock
+        # before it can recover any claims made by a previous drain.
+        if job_recovery_state(row, _pid_alive, cutoff, owns_drain=True) is not None:
             return True
-
-        claimant = row["claimed_by"] or ""
-        if row["state"] in ("claimed", "running") and claimant.startswith("worker-"):
-            try:
-                pid = int(claimant.split("-", 1)[1])
-            except (ValueError, IndexError):
-                continue
-            if not _pid_alive(pid):
-                return True
     return False
 
 
@@ -359,11 +349,14 @@ def _start_queue_drainer() -> None:
         from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
         config = Config.load(project_path=project_path)
         project_id = resolve_project_id(project_path, config)
-        _worker_log(project_id, f"mcp-drainer started (cwd={project_path})")
+        def worker_log(message: str) -> None:
+            _worker_log(project_id, message, log_dir=config.logs_dir)
+
+        worker_log(f"mcp-drainer started (cwd={project_path})")
         try:
             sync_codex_rollouts(project_path, config=config, spawn_worker=False)
         except Exception as exc:
-            _worker_log(project_id, f"mcp-drainer codex-sync error: {exc}")
+            worker_log(f"mcp-drainer codex-sync error: {exc}")
         _time.sleep(10.0)  # let session start settle before first drain
         while True:
             try:
@@ -375,12 +368,12 @@ def _start_queue_drainer() -> None:
                     with get_connection(db_path) as conn:
                         should_process = _queue_needs_processing(conn, project_id)
                     if should_process:
-                        _worker_log(project_id, "mcp-drainer: queued or recoverable jobs — draining")
+                        worker_log("mcp-drainer: queued or recoverable jobs — draining")
                         # Recovery and processing both occur inside process_jobs'
                         # single-flight lock; the poll above is read-only.
                         process_jobs(project_path, config=config)
             except Exception as exc:
-                _worker_log(project_id, f"mcp-drainer error: {exc}")
+                worker_log(f"mcp-drainer error: {exc}")
             _time.sleep(15.0)
 
     threading.Thread(target=_loop, daemon=True, name="cognikernel-queue-drainer").start()

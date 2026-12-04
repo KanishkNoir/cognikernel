@@ -9,6 +9,84 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Identical transcript chunks now keep their own evidence IDs when they belong
+  to different sessions, sources, or predecessor records. Schema 23 preserves
+  existing IDs and links as recorded. Stop older CogniKernel processes before
+  upgrading a shared store, and keep a pre-upgrade backup for rollback.
+- `cognikernel reset` now clears the project's search index, render ledger,
+  write cache, and quality counters along with its stored claims and evidence.
+- Reworded decisions go through supersession checks before they can replace an
+  older claim. Reversing the direction of a decision no longer counts as a
+  repeat of the original.
+- The worker records when it archives a claim, so `cognikernel show --as-of`
+  can place that claim accurately before and after its archive time.
+- Project setup merges the CogniKernel MCP server into existing Claude
+  configuration, uses the Python environment that ran `init`, and reports
+  malformed harness settings before writing configuration files.
+- Project config reports mistyped flags and invalid budgets and uses the
+  next available value. Section budget overrides apply per section.
+- Capture now commits evidence and its extraction job together. Schema 24
+  records committed merges for each capture, including empty and rejected
+  batches. It preserves existing replay markers from provenance and job
+  acknowledgements. Stop older workers before opening the store with schema 24.
+- Inline extraction, queue workers, and manual replay now normalize captured
+  transcripts the same way and use the stored Git diff and commit SHA. Manual
+  replay completes the original job, and malformed JSONL records no longer
+  prevent valid records in the same capture from being processed.
+- Rebuilds read the source database without upgrading it and preserve capture
+  metadata in a separate database. Partial rebuilds copy the older evidence
+  they need to reconstruct selected captures.
+- The operating system holds each project's worker lock for the life of the
+  drain. Recovery can resume jobs as soon as the previous worker exits.
+- Schema 25 records decay once per project and session, including interleaved
+  sessions. It carries forward the last recorded decay session for each
+  project. Stop older CogniKernel workers and writers before upgrading a shared store.
+- Project registration records the path that owns the selected store. Codex
+  sync includes subdirectory sessions owned by that store and respects
+  independently registered projects. Doctor reports conflicting legacy
+  registrations without editing them.
+- Projection rebuilds save the watermark and rendered inputs from a single
+  transaction. The newest event advances the watermark even when it is
+  hidden. Event and import-graph changes invalidate cached projections.
+- Evidence receipts now record the effective extractor, any fallback, and
+  the supersession settings used by the merge. `cognikernel why` reports this
+  policy when available. Installation and doctor fingerprint local encoder
+  files for reuse during inference. Worker logs follow the project data directory.
+- Writable connections reject stores with a newer schema. Workers stop
+  without retrying, and `cognikernel doctor` reports both versions through
+  a read-only check.
+- Extraction jobs reuse their database connection through merge and recheck the
+  schema before writing. Workers also reuse the claim connection to check for
+  queued work when a claim returns empty.
+- Recall and related-memory lookups open initialized stores read-only.
+  Older stores still run migrations before querying.
+- `doctor`, `failures`, `show --as-of`, `explain-recall`, and `why` use the
+  same read-only path for initialized stores. `doctor` reuses its inspection
+  connection for subsystem checks. `failures --replay` can still recover and
+  complete a dead-lettered job.
+- Merge reuses an event's computed embedding when scoring supersession
+  candidates. Broad and filtered extraction both apply captured Git changes
+  after transcript classification.
+- Codex sync stops its bounded header read as soon as it finds session
+  metadata, reducing how much content it reads from unrelated rollouts.
+- Supersession skips model scoring for pairs that cannot affect the result.
+  The original cross-encoder shortlist still bounds which pairs can match.
+- Merge can score cross-encoder batches before taking the SQLite write lock.
+  It rebuilds each shortlist inside the transaction and reuses scores for
+  identical ordered model inputs. With a cold embedding model, preparation
+  is limited to the first candidate.
+- When the embedding model is warm, merge prepares eligible event vectors
+  before taking the SQLite write lock. It persists vectors with the admitted
+  events and computes any missing vectors on demand.
+- Lexical supersession stops edit-distance comparisons once they cannot reach
+  the existing match threshold.
+- Opt-in merge diagnostics record SQLite lock acquisition, lock hold, elapsed
+  merge time, and cross-encoder preparation counts in local JSON Lines files.
+- Broad extraction preserves explicit user declarations that name the next
+  thread when the salience head marks them as noise.
+
 ---
 
 ## [0.1.3] — 2026-09-14

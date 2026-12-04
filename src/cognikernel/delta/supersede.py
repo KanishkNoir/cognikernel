@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from dataclasses import dataclass
+from math import ceil
 from typing import TYPE_CHECKING
 
 # Subject-normalization primitives live in utils.subject (a dependency-free base)
@@ -22,6 +24,11 @@ from cognikernel.quality.detectors import describes_future_session_handoff
 from cognikernel.storage.events import set_superseded_by
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from numpy import ndarray
+
+    from cognikernel.delta.supersede_xenc import BatchScores
     from cognikernel.storage.events import Event
 
 _SUPERSESSION_TYPES: frozenset[str] = frozenset({
@@ -101,25 +108,60 @@ def levenshtein_normalized(a: str, b: str) -> float:
     return prev[n] / m
 
 
+def _edit_distance_within_threshold(a: str, b: str) -> bool:
+    a = a.lower().strip()
+    b = b.lower().strip()
+    if a == b:
+        return True
+    if len(a) < len(b):
+        a, b = b, a
+    m, n = len(a), len(b)
+    gap = m - n
+    if gap / m > LEVENSHTEIN_THRESHOLD:
+        return False
+
+    # Round up for pruning, then compare the normalized distance as before.
+    # The endpoint diagonals differ by the required deletions. Each step past
+    # either endpoint diagonal costs two extra edits to leave and return.
+    budget = ceil(m * LEVENSHTEIN_THRESHOLD)
+    slack = (budget - gap) // 2
+    exceeded = budget + 1
+    previous = [exceeded] * (n + 2)
+    current = previous.copy()
+    initial_width = min(n, slack) + 1
+    previous[:initial_width] = range(initial_width)
+
+    for i, char in enumerate(a, start=1):
+        first = max(1, i - gap - slack)
+        last = min(n, i + slack)
+        # Reset the cells adjacent to the band before reusing the row.
+        current[first - 1] = i if i <= gap + slack else exceeded
+        current[last + 1] = exceeded
+        for j in range(first, last + 1):
+            current[j] = min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (char != b[j - 1]),
+            )
+        if min(current[first - 1:last + 1]) > budget:
+            return False
+        previous, current = current, previous
+    return previous[n] / m <= LEVENSHTEIN_THRESHOLD
+
+
 def descriptions_overlap(desc_a: str, desc_b: str) -> bool:
     """Return True if two descriptions express the same concept.
 
-    Exact semantics: ``jaccard >= JACCARD_THRESHOLD OR levenshtein <= LEVENSHTEIN_THRESHOLD``.
-
-    De-quadratic pruning (no behavior change): Jaccard (O(tokens)) is checked
-    first and short-circuits. If it fails, a length bound rules out Levenshtein
-    cheaply — normalized edit distance is at least ``|len_a − len_b| / max(len)``,
-    so when that lower bound already exceeds the threshold the O(m·n) Levenshtein
-    computation is skipped entirely. This is exact: it never changes the result,
-    only avoids work on length-disparate (hence non-matching) pairs, which is the
-    common case during a merge scan.
+    Check Jaccard first, then the length guard and the inclusive normalized
+    Levenshtein threshold. The edit-distance pass visits only cells that could
+    still reach the threshold and stops when a whole row exceeds the budget.
     """
     if jaccard_similarity(desc_a, desc_b) >= JACCARD_THRESHOLD:
         return True
     la, lb = len(desc_a.strip()), len(desc_b.strip())
     if la and lb and abs(la - lb) / max(la, lb) > LEVENSHTEIN_THRESHOLD:
         return False  # Levenshtein lower bound already exceeds the threshold
-    return levenshtein_normalized(desc_a, desc_b) <= LEVENSHTEIN_THRESHOLD
+    return _edit_distance_within_threshold(desc_a, desc_b)
 
 
 # ── subject-keyed supersession (revived from a6b5d15) ────────────────────────
@@ -305,6 +347,194 @@ _XENC_SUPERSEDE_MIN: float = 0.97   # high precision bar for the cross-encoder s
 _XENC_JAC_MIN: float = 0.3          # required lexical co-fire
 
 
+def cross_encoder_operating_point(deployed_min: float | None) -> float:
+    return deployed_min if deployed_min is not None and 0 < deployed_min <= 1 else _XENC_SUPERSEDE_MIN
+
+
+@dataclass(frozen=True)
+class CrossEncoderBatch:
+    pairs: list[tuple[str, str]]
+    scores: list[float | None]
+    batch_scores: BatchScores
+
+    def prepared_pair_count(self) -> int:
+        return sum(len(scores) for scores in self.batch_scores.values())
+
+    def score_live(
+        self, pairs: list[tuple[str, str]], record_reused_pairs: Callable[[int], None] | None,
+    ) -> list[float | None]:
+        if pairs == self.pairs and all(score is not None for score in self.scores):
+            if record_reused_pairs is not None:
+                record_reused_pairs(self.prepared_pair_count())
+            return self.scores
+
+        from cognikernel.delta import supersede_xenc
+
+        if record_reused_pairs is None:
+            return supersede_xenc.prob_supersedes_batch(pairs, batch_scores=self.batch_scores)
+        prepared_keys = set(self.batch_scores)
+        reused_keys = set()
+        scores = supersede_xenc.prob_supersedes_batch(
+            pairs, batch_scores=self.batch_scores, reused_batch_keys=reused_keys,
+        )
+        # A later live batch can also reuse scores first computed under the lock.
+        record_reused_pairs(sum(len(self.batch_scores[key]) for key in prepared_keys & reused_keys))
+        return scores
+
+
+def _schema_ddl_scope(payload: dict) -> str:
+    """Read the table-qualified subject produced by DDL extraction."""
+    subject = payload.get("subject")
+    if payload.get("provenance") == "schema_ddl" and isinstance(subject, str):
+        return subject.strip().casefold()
+    return ""
+
+
+def _eligible_candidates(
+    conn: sqlite3.Connection, new_event: Event,
+) -> tuple[list[sqlite3.Row], dict[int, str]]:
+    # Candidate types: always the same type; plus, when the new event is in the
+    # choice family, the other choice-family types so a decision can supersede a
+    # same-subject constraint and vice-versa (F1). Cross-type matches are held to
+    # the stricter subject gate below.
+    cand_types = {new_event.event_type}
+    if new_event.event_type in _CHOICE_FAMILY:
+        cand_types |= _CHOICE_FAMILY
+    type_placeholders = ",".join("?" * len(cand_types))
+
+    rows = conn.execute(
+        f"""
+        SELECT id, payload, created_at, evidence_id, event_type, session_id FROM events
+        WHERE project_id    = ?
+          AND event_type    IN ({type_placeholders})
+          AND archived      = 0
+          AND superseded_by IS NULL
+          AND content_hash != ?
+        """,
+        (new_event.project_id, *sorted(cand_types), new_event.content_hash),
+    ).fetchall()
+    if not rows:
+        return rows, {}
+
+    new_desc = new_event.payload.get("description", "")
+    new_auth = _AUTHORITY_PRECEDENCE.get(
+        new_event.payload.get("authority", ""), _AUTHORITY_DEFAULT
+    )
+    new_created = new_event.created_at
+    new_evidence = new_event.evidence_id
+    new_ddl_scope = _schema_ddl_scope(new_event.payload)
+    thread_scoped = new_event.event_type in _THREAD_SESSION_SCOPED_TYPES
+    new_handoff = thread_scoped and describes_future_session_handoff(new_desc)
+
+    eligible: dict[int, str] = {}
+    for row in rows:
+        # Threads collapse narration within one session and may share evidence.
+        # Other claims must come from distinct evidence to supersede each other.
+        if thread_scoped:
+            if row["session_id"] != new_event.session_id:
+                continue
+        elif new_evidence is not None and row["evidence_id"] == new_evidence:
+            continue
+
+        c_created = row["created_at"]
+        if c_created is not None and new_created is not None and c_created > new_created:
+            continue
+        payload = json.loads(row["payload"])
+        cand_auth = _AUTHORITY_PRECEDENCE.get(payload.get("authority", ""), _AUTHORITY_DEFAULT)
+        if new_auth < cand_auth:
+            continue
+        if new_ddl_scope:
+            candidate_scope = _schema_ddl_scope(payload)
+            if candidate_scope and candidate_scope != new_ddl_scope:
+                continue
+        description = payload.get("description", "")
+        # Keep an explicit handoff active when the incoming thread is narration.
+        if thread_scoped and not new_handoff and describes_future_session_handoff(description):
+            continue
+        eligible[row["id"]] = description
+
+    return rows, eligible
+
+
+def _candidate_cosines(
+    conn: sqlite3.Connection,
+    new_event: Event,
+    rows: list[sqlite3.Row],
+    query_embedding: ndarray | None,
+) -> dict[int, float]:
+    try:
+        import numpy as np
+
+        from cognikernel.embedding.input import embedding_input
+        from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION, embed_text
+        from cognikernel.embedding.store import load_embeddings
+
+        query_vec = query_embedding
+        if query_vec is None:
+            query_vec = embed_text(embedding_input(new_event.payload, new_event.event_type))
+        if query_vec is None:
+            return {}
+        qv = np.asarray(query_vec, dtype="float32")
+        embeddings = load_embeddings(conn, [row["id"] for row in rows], EMBEDDING_MODEL_VERSION)
+        return {cid: float(qv @ np.asarray(vec, dtype="float32")) for cid, vec in embeddings.items()}
+    except Exception:
+        return {}
+
+
+def _cross_encoder_candidates(
+    new_event: Event,
+    rows: list[sqlite3.Row],
+    eligible: dict[int, str],
+    cand_cos: dict[int, float],
+) -> list[tuple[int, str]]:
+    same_type = [row["id"] for row in rows if row["event_type"] == new_event.event_type]
+    ranked = sorted(
+        (cid for cid in same_type if cid in cand_cos),
+        key=cand_cos.__getitem__, reverse=True,
+    )
+    # Filtering before ranking would promote candidates outside the original cap.
+    shortlist = ranked[:_XENC_MAX_CANDIDATES] or same_type[:_XENC_MAX_CANDIDATES]
+    new_desc = new_event.payload.get("description", "")
+    return [
+        (cid, eligible[cid]) for cid in shortlist
+        if cid in eligible and eligible[cid]
+        and jaccard_similarity(new_desc, eligible[cid]) >= _XENC_JAC_MIN
+    ]
+
+
+def supports_cross_encoder(event: Event) -> bool:
+    return (
+        event.event_type in _SUPERSESSION_TYPES
+        and event.event_type not in _THREAD_SESSION_SCOPED_TYPES
+        and bool(event.payload.get("description", ""))
+    )
+
+
+def prepare_cross_encoder_batch(
+    conn: sqlite3.Connection, new_event: Event, *, query_embedding: ndarray | None = None,
+) -> CrossEncoderBatch | None:
+    """Score prospective inputs without holding a write transaction."""
+    if not supports_cross_encoder(new_event):
+        return None
+
+    new_desc = new_event.payload.get("description", "")
+    rows, eligible = _eligible_candidates(conn, new_event)
+    if not eligible:
+        return None
+    cand_cos = _candidate_cosines(conn, new_event, rows, query_embedding)
+    pairs = [(new_desc, desc) for _, desc in _cross_encoder_candidates(new_event, rows, eligible, cand_cos)]
+    if not pairs:
+        return None
+
+    from cognikernel.delta import supersede_xenc
+
+    if supersede_xenc.is_available():
+        batch_scores: BatchScores = {}
+        scores = supersede_xenc.prob_supersedes_batch(pairs, batch_scores=batch_scores)
+        return CrossEncoderBatch(pairs, scores, batch_scores)
+    return None
+
+
 def find_superseded(
     conn: sqlite3.Connection,
     new_event: Event,
@@ -312,16 +542,18 @@ def find_superseded(
     use_embeddings: bool = True,
     use_cross_encoder: bool = False,
     with_reasons: bool = False,
+    policy: dict | None = None,
+    query_embedding: ndarray | None = None,
+    prepared_batch: CrossEncoderBatch | None = None,
+    record_reused_pairs: Callable[[int], None] | None = None,
 ) -> list[int] | list[tuple[int, str]]:
     """Gated supersession finder (temporal + authority + provenance + lexical/semantic).
 
     Returns ids of active, same-type events that `new_event` supersedes. The
-    three structured gates always apply. `use_embeddings` toggles only the
-    semantic candidate axis: when False, no embedding model is loaded and
-    matching is gated-lexical (the safe baseline for config.embedding_enabled =
-    False); when True (and the model is available), cosine retrieval contributes
-    additional candidates on top. The new event is assumed to be the most recent
-    assertion.
+    three structured gates always apply. `use_embeddings` enables cosine as
+    a matching signal. The optional cross-encoder also uses cosine to rank its
+    shortlist when vectors are available. The new event is assumed to be the
+    most recent assertion.
 
     `THREAD_OPEN` (T-202b / #20 Defect B) is the one exception to all of that:
     no topical predicate, the provenance gate is bypassed rather than applied,
@@ -350,61 +582,31 @@ def find_superseded(
     if new_event.event_type not in _SUPERSESSION_TYPES:
         return []
 
-    # Candidate types: always the same type; plus, when the new event is in the
-    # choice family, the other choice-family types so a decision can supersede a
-    # same-subject constraint and vice-versa (F1). Cross-type matches are held to
-    # the stricter subject gate below.
-    cand_types = {new_event.event_type}
-    if new_event.event_type in _CHOICE_FAMILY:
-        cand_types |= _CHOICE_FAMILY
-    type_placeholders = ",".join("?" * len(cand_types))
-
-    rows = conn.execute(
-        f"""
-        SELECT id, payload, created_at, evidence_id, event_type, session_id FROM events
-        WHERE project_id    = ?
-          AND event_type    IN ({type_placeholders})
-          AND archived      = 0
-          AND superseded_by IS NULL
-          AND content_hash != ?
-        """,
-        (new_event.project_id, *sorted(cand_types), new_event.content_hash),
-    ).fetchall()
-    if not rows:
+    rows, eligible = _eligible_candidates(conn, new_event)
+    if not eligible:
         return []
+    if new_event.event_type in _THREAD_SESSION_SCOPED_TYPES:
+        return [(cid, "thread_recency") for cid in eligible] if with_reasons else list(eligible)
 
     new_desc = new_event.payload.get("description", "")
-    new_auth = _AUTHORITY_PRECEDENCE.get(
-        new_event.payload.get("authority", ""), _AUTHORITY_DEFAULT
-    )
-    new_created = new_event.created_at
-    new_evidence = new_event.evidence_id
 
-    # Candidate cosine scores (shared by the semantic + cross-encoder axes). Embeddings
-    # are stored regardless of config, so we score once and reuse. Computed only when an
-    # embedding-backed axis is on; empty when the model/vectors are unavailable.
-    cand_cos: dict[int, float] = {}
-    if use_embeddings or use_cross_encoder:
-        try:
-            import numpy as _np
-
-            from cognikernel.embedding.input import embedding_input
-            from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION, embed_text
-            from cognikernel.embedding.store import load_embeddings
-
-            query_vec = embed_text(embedding_input(new_event.payload, new_event.event_type))
-            if query_vec is not None:
-                qv = _np.asarray(query_vec, dtype="float32")
-                cand_emb = load_embeddings(conn, [r["id"] for r in rows], EMBEDDING_MODEL_VERSION)
-                cand_cos = {cid: float(qv @ _np.asarray(v, dtype="float32")) for cid, v in cand_emb.items()}
-        except Exception:
-            cand_cos = {}
+    # Cosine ranking is shared by semantic matching and the cross-encoder.
+    cand_cos = _candidate_cosines(conn, new_event, rows, query_embedding) if (
+        use_embeddings or use_cross_encoder
+    ) else {}
 
     # Semantic axis (optional, additive): candidates above the safe cosine threshold.
     sem_matches: set[int] = (
         {cid for cid, c in cand_cos.items() if c >= SUPERSESSION_COSINE_THRESHOLD}
         if use_embeddings else set()
     )
+    if cand_cos and policy is not None:
+        from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION
+
+        policy["embedding_model"] = EMBEDDING_MODEL_VERSION
+        if use_embeddings:
+            policy["semantic_used"] = True
+            policy["semantic_min"] = SUPERSESSION_COSINE_THRESHOLD
 
     # Cross-encoder axis (R5, optional + additive): a learned PAIRWISE scorer that catches
     # paraphrased corrections lexical+cosine miss WITHOUT the same-area false positives a
@@ -413,113 +615,54 @@ def find_superseded(
     # regardless of store size. Additive above the always-on gates; fail-open (no model ->
     # empty). Precision-calibrated threshold ships with the model. Same-type only.
     xenc_matches: set[int] = set()
-    if use_cross_encoder:
+    if use_cross_encoder and new_desc:
+        trace = policy["cross_encoder"] if policy is not None else None
         try:
-            from cognikernel.delta import supersede_xenc
+            scorable = _cross_encoder_candidates(new_event, rows, eligible, cand_cos)
+            available = False
+            if scorable:
+                from cognikernel.delta import supersede_xenc
 
-            if supersede_xenc.is_available():
+                available = supersede_xenc.is_available()
+                if trace is not None:
+                    trace["available"] = available
+            if available:
                 # Operating point: a shipped, re-validated deployed_min from the
                 # model's threshold.json wins; else the store-validated constant.
                 # (threshold.json's raw val-calibrated `threshold` is NEVER used
                 # here — val calibration doesn't transfer to real stores.)
-                xenc_min = supersede_xenc.deployed_min() or _XENC_SUPERSEDE_MIN
-                by_id = {r["id"]: r for r in rows if r["event_type"] == new_event.event_type}
-                ranked = sorted(
-                    (cid for cid in by_id if cid in cand_cos),
-                    key=lambda c: cand_cos[c], reverse=True,
-                )
-                shortlist = ranked[:_XENC_MAX_CANDIDATES] or list(by_id)[:_XENC_MAX_CANDIDATES]
-                descriptions = [
-                    json.loads(by_id[cid]["payload"]).get("description", "")
-                    for cid in shortlist
-                ]
-                scores = supersede_xenc.prob_supersedes_batch(
-                    [(new_desc, description) for description in descriptions]
-                )
-                for cid, cd, p in zip(shortlist, descriptions, scores):
-                    # HYBRID: high cross-encoder score AND a lexical co-fire (filters the
-                    # topical false positives the cross-encoder produces alone).
-                    if (p is not None and p >= xenc_min
-                            and jaccard_similarity(new_desc, cd) >= _XENC_JAC_MIN):
+                xenc_min = cross_encoder_operating_point(supersede_xenc.deployed_min())
+                pairs = [(new_desc, description) for _, description in scorable]
+                # Reuse scores only for identical model inputs in identical order.
+                # Map them to the live row IDs from this transaction.
+                if prepared_batch is not None:
+                    scores = prepared_batch.score_live(pairs, record_reused_pairs)
+                else:
+                    scores = supersede_xenc.prob_supersedes_batch(pairs)
+                if trace is not None:
+                    trace.update(
+                        min_probability=xenc_min,
+                        min_jaccard=_XENC_JAC_MIN,
+                        artifacts=supersede_xenc.loaded_fingerprints(),
+                    )
+                    scored = sum(score is not None for score in scores)
+                    trace["scored_pairs"] += scored
+                    trace["unscored_pairs"] += len(scorable) - scored
+                for (cid, _), p in zip(scorable, scores):
+                    if p is not None and p >= xenc_min:
                         xenc_matches.add(cid)
         except Exception:
             xenc_matches = set()
-
-    thread_scoped = new_event.event_type in _THREAD_SESSION_SCOPED_TYPES
+            if trace is not None:
+                trace["errors"] = trace.get("errors", 0) + 1
 
     superseded: list[int] = []
     reasons: dict[int, str] = {}
     for row in rows:
-        # Provenance gate (E2): only supersede across a DIFFERENT transcript. A
-        # match within the same evidence is a duplicate capture of one statement
-        # (restatement), not a later evolution — so it must not be superseded.
-        # THREAD_OPEN is the deliberate exception: every candidate in the volume
-        # this exists to fix (see _THREAD_SESSION_SCOPED_TYPES above) shares the
-        # new event's own evidence_id, since one session's transcript is one
-        # evidence row — excluding same-evidence here would exclude the entire
-        # problem this change targets. The session-scope check below takes over
-        # the gating job the provenance check would otherwise do.
-        if (not thread_scoped
-                and new_evidence is not None and row["evidence_id"] == new_evidence):
+        if row["id"] not in eligible:
             continue
-
-        # Session-scope gate (THREAD_OPEN only): a candidate from a DIFFERENT
-        # session is never eligible. This is what keeps this change from also
-        # firing across sessions, where an ordinary later instruction could
-        # outrank a genuinely still-open thread from an earlier session —
-        # turning a lost ranking tie-break (T-202a, a separate open defect)
-        # into an outright, unrecoverable deletion. Restricting to same-session
-        # candidates only affects the specific in-session pile-up this fix
-        # targets.
-        if thread_scoped and row["session_id"] != new_event.session_id:
-            continue
-
-        cand_payload = json.loads(row["payload"])
-        cand_desc = cand_payload.get("description", "")
-
-        # Temporal gate: only supersede an event that is not newer than this one.
-        c_created = row["created_at"]
-        if c_created is not None and new_created is not None and c_created > new_created:
-            continue
-
-        # Authority gate: a less-authoritative event must not supersede a more-
-        # authoritative one.
-        cand_auth = _AUTHORITY_PRECEDENCE.get(
-            cand_payload.get("authority", ""), _AUTHORITY_DEFAULT
-        )
-        if new_auth < cand_auth:
-            continue
-
-        if thread_scoped:
-            # Recency is ASYMMETRIC (#25): narration may collapse narration,
-            # but it must not delete an explicit handoff to a later session.
-            #
-            # Without this, the rule is blind to what it supersedes, and a real
-            # queued item stated early in a session is deleted by whatever
-            # "now doing X" line happened to come last. Measured on the four
-            # benchmark stores: 15 genuine handoffs destroyed in one replay,
-            # including ones no later statement replaced. That is strictly
-            # worse than the pile-up this rule exists to fix — a mis-ranked
-            # thread is recoverable, a deleted one is not.
-            #
-            # The shield uses the NARROW handoff predicate, not the broad
-            # deferred-work one D9 uses: shielding everything the broad
-            # predicate flags would re-admit most of the narration pile-up
-            # (see the note above _HANDOFF_MARKERS). A handoff superseding
-            # another handoff is left alone — that is a genuine update to
-            # which thread is current, not narration overwriting it.
-            if (describes_future_session_handoff(cand_desc)
-                    and not describes_future_session_handoff(new_desc)):
-                continue
-
-            # No topical predicate — see _THREAD_SESSION_SCOPED_TYPES. Every
-            # candidate that reached this point already passed session-scope +
-            # temporal + authority, which is the complete eligibility test for
-            # "this is an earlier statement from the same session's narration
-            # that the new one supersedes."
-            superseded.append(row["id"])
-            reasons[row["id"]] = "thread_recency"
-        elif row["event_type"] == new_event.event_type:
+        cand_desc = eligible[row["id"]]
+        if row["event_type"] == new_event.event_type:
             # Same type: full predicate — cross-encoder OR semantic OR lexical OR
             # subject, evaluated in that order so the reason attributed below
             # (T-103 / #13) matches the most specific mechanism that actually

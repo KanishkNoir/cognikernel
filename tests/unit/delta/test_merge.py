@@ -10,6 +10,7 @@ import pytest
 
 from cognikernel.delta.decay import DECAY_FACTOR
 from cognikernel.delta.merge import execute_merge, merge_event
+from cognikernel.storage.connection import get_connection
 from cognikernel.storage.evidence import store_evidence
 from cognikernel.storage.events import Event, MAX_EVENT_WEIGHT, WEIGHT_INCREMENT_ON_DEDUP, insert_event
 
@@ -33,6 +34,309 @@ def get_row(conn: sqlite3.Connection, content_hash: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM events WHERE content_hash = ?", (content_hash,)
     ).fetchone()
+
+
+def test_verbatim_echo_with_a_different_hash_keeps_the_original_claim(conn: sqlite3.Connection) -> None:
+    original = make_event(session_id="old", content_hash="old-hash")
+    restatement = make_event(
+        session_id="new", content_hash="new-hash",
+        payload={"description": "Use SQLite  for local storage"},
+    )
+    execute_merge(conn, "old", [original])
+    execute_merge(conn, "new", [restatement])
+
+    row = get_row(conn, "old-hash")
+    assert row["mention_count"] == 2
+    assert row["superseded_by"] is None
+    assert get_row(conn, "new-hash") is None
+
+
+@pytest.mark.parametrize("scenario", ["cold", "cold_retry", "warm", "warm_miss", "existing_transaction"])
+def test_merge_reuses_the_embedding_or_retries_when_it_becomes_available(conn, monkeypatch, scenario):
+    np = pytest.importorskip("numpy")
+    from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION
+    from cognikernel.embedding.store import load_embeddings, upsert_embedding
+
+    previous = insert_event(conn, make_event(
+        session_id="old", content_hash="before", created_at=1000,
+        payload={"description": "Store audit events in a database cluster."},
+    ))
+    vector = np.array([1, 0, 0, 0], dtype="float32")
+    upsert_embedding(conn, previous, vector, EMBEDDING_MODEL_VERSION)
+    conn.commit()
+
+    calls = []
+
+    def embed_text(text):
+        calls.append(conn.in_transaction)
+        if scenario in {"cold_retry", "warm_miss"} and len(calls) == 1:
+            return None
+        return vector
+
+    monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: not scenario.startswith("cold"))
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", embed_text)
+    replacement = make_event(
+        session_id="new", content_hash="after", created_at=2000,
+        payload={"description": "Preserve historical reports with independent replicas."},
+    )
+    if scenario == "existing_transaction":
+        conn.execute("BEGIN IMMEDIATE")
+    result = execute_merge(conn, "new", [replacement], embed_events=True)
+    assert result["superseded"] == 1
+    assert get_row(conn, "before")["supersede_reason"] == "semantic"
+    assert calls == {
+        "cold": [True],
+        "cold_retry": [True, True],
+        "warm": [False],
+        "warm_miss": [False, True],
+        "existing_transaction": [True],
+    }[scenario]
+    stored = load_embeddings(conn, [replacement.id], EMBEDDING_MODEL_VERSION)
+    assert bool(stored) == (scenario != "cold_retry")
+
+
+def test_warm_merge_prepares_multiple_admitted_embeddings_and_skips_replay(conn, monkeypatch):
+    np = pytest.importorskip("numpy")
+    from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION
+    from cognikernel.embedding.store import load_embeddings
+
+    insert_event(conn, make_event(session_id="old", content_hash="old"))
+    evidence_id = store_evidence(conn, "proj1", "new", "transcript", "embedding fixture")
+    echo = make_event(session_id="new", evidence_id=evidence_id, content_hash="echo")
+    rejected = make_event(
+        session_id="new", evidence_id=evidence_id, content_hash="rejected", event_type="CONSTRAINT_HARD",
+        payload={"description": "Should we just bring in Celery?"},
+    )
+    incoming = [
+        make_event(session_id="new", evidence_id=evidence_id, content_hash=text, payload={"description": text})
+        for text in ("Archive billing exports in daily batches.", "Keep audit logs for seven years.")
+    ]
+    calls = []
+
+    def embed_text(text):
+        calls.append((text, conn.in_transaction))
+        return np.array([1, 0] if len(calls) == 1 else [0, 1], dtype="float32")
+
+    monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: True)
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", embed_text)
+    batch = [echo, rejected, *incoming]
+    result = execute_merge(conn, "new", batch)
+    assert (result["inserted"], result["updated"], result["rejected"]) == (2, 1, 1)
+    assert not any(execute_merge(conn, "new", batch).values())
+    assert calls == [(event.payload["description"], False) for event in incoming]
+    stored = load_embeddings(conn, [event.id for event in incoming], EMBEDDING_MODEL_VERSION)
+    assert {key: value.tolist() for key, value in stored.items()} == {
+        incoming[0].id: [1, 0], incoming[1].id: [0, 1],
+    }
+
+
+def test_warm_merge_embeds_an_echo_if_a_concurrent_writer_archives_its_match(conn, tmp_db, monkeypatch):
+    np = pytest.importorskip("numpy")
+    from cognikernel.embedding.store import load_embeddings
+
+    old_id = insert_event(conn, make_event(session_id="old", content_hash="before"))
+    echo = make_event(session_id="new", content_hash="echo")
+    other = make_event(
+        session_id="new", content_hash="other", payload={"description": "Keep audit logs for seven years."},
+    )
+    calls = []
+
+    def embed_text(text):
+        calls.append((text, conn.in_transaction))
+        if not conn.in_transaction:
+            with get_connection(tmp_db) as writer, writer:
+                writer.execute("PRAGMA busy_timeout = 100")
+                writer.execute("UPDATE events SET archived = 1 WHERE id = ?", (old_id,))
+        return np.array([1, 0], dtype="float32")
+
+    monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: True)
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", embed_text)
+    assert execute_merge(conn, "new", [echo, other])["inserted"] == 2
+    assert calls == [(other.payload["description"], False), (echo.payload["description"], True)]
+    assert set(load_embeddings(conn, [echo.id, other.id])) == {echo.id, other.id}
+
+
+@pytest.mark.parametrize("scenario", ["stable", "concurrent_write", "preparation_error", "existing_transaction"])
+def test_merge_revalidates_prepared_cross_encoder_inputs(conn, tmp_db, monkeypatch, scenario):
+    from cognikernel.delta import supersede_xenc
+
+    old = make_event(
+        session_id="old", content_hash="old", created_at=1000,
+        payload={"description": "Archive audit logs in compressed daily files."},
+    )
+    peer = make_event(
+        session_id="peer", content_hash="peer", created_at=1500,
+        payload={"description": "Archive daily audit logs in cold object storage."},
+    )
+    incoming = make_event(
+        session_id="new", content_hash="new", created_at=2000,
+        payload={"description": "Archive audit logs daily on a dedicated replica."},
+    )
+    old_id = insert_event(conn, old)
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+    monkeypatch.setattr("cognikernel.delta.supersede._XENC_MAX_CANDIDATES", 1)
+    monkeypatch.setattr(supersede_xenc, "is_available", lambda: True)
+    monkeypatch.setattr(supersede_xenc, "deployed_min", lambda: None)
+
+    calls = []
+
+    def score(pairs, **_):
+        calls.append((conn.in_transaction, pairs))
+        if scenario == "preparation_error" and not conn.in_transaction:
+            raise RuntimeError("preparation failed")
+        if scenario == "concurrent_write" and not conn.in_transaction:
+            with get_connection(tmp_db) as writer:
+                writer.execute("PRAGMA busy_timeout = 100")
+                writer.execute("UPDATE events SET archived = 1 WHERE id = ?", (old_id,))
+                insert_event(writer, peer)
+        return [0.99 if previous == old.payload["description"] else 0.0 for _, previous in pairs]
+
+    monkeypatch.setattr(supersede_xenc, "prob_supersedes_batch", score)
+    if scenario == "existing_transaction":
+        conn.execute("BEGIN IMMEDIATE")
+    execute_merge(conn, "new", [incoming], use_cross_encoder=True)
+
+    old_pair = (incoming.payload["description"], old.payload["description"])
+    if scenario == "concurrent_write":
+        peer_pair = (incoming.payload["description"], peer.payload["description"])
+        assert calls == [(False, [old_pair]), (True, [peer_pair])]
+        assert get_row(conn, "old")["superseded_by"] is None
+        assert get_row(conn, "peer")["supersede_reason"] != "cross_encoder"
+    else:
+        expected = {
+            "stable": [(False, [old_pair])],
+            "preparation_error": [(False, [old_pair]), (True, [old_pair])],
+            "existing_transaction": [(True, [old_pair])],
+        }
+        assert calls == expected[scenario]
+        assert get_row(conn, "old")["superseded_by"] == incoming.id
+        assert get_row(conn, "old")["supersede_reason"] == "cross_encoder"
+
+
+def test_merge_reuses_unchanged_encoded_batches_after_an_earlier_supersession(conn, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    np = pytest.importorskip("numpy")
+    from cognikernel.delta import supersede_xenc
+    from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION
+    from cognikernel.embedding.store import upsert_embedding
+
+    descriptions = [
+        "Archive audit logs in compressed daily files.",
+        "Archive daily audit logs in cold object storage.",
+        "Archive daily audit logs on a standalone spool.",
+        "Archive audit logs daily on a dedicated replica.",
+        "Archive daily audit logs in a centralized reporting database.",
+    ]
+    events = [
+        make_event(session_id="old" if i < 3 else "new", content_hash=str(i),
+                   created_at=1000 + i, payload={"description": text})
+        for i, text in enumerate(descriptions)
+    ]
+    vector = np.array([1, 0], dtype="float32")
+    for event in events[:3]:
+        event_id = insert_event(conn, event)
+        upsert_embedding(conn, event_id, vector, EMBEDDING_MODEL_VERSION)
+    conn.commit()
+
+    class Tokenizer:
+        def encode_batch(self, pairs):
+            return [SimpleNamespace(ids=[descriptions.index(new), descriptions.index(old)]
+                                        + [0] * descriptions.index(old), type_ids=[])
+                    for new, old in pairs]
+
+    calls = []
+
+    class Session:
+        def run(self, _, inputs):
+            new, old = inputs["input_ids"][0, :2].tolist()
+            calls.append((conn.in_transaction, new, old))
+            return [np.array([[8.0 if (new, old) in {(3, 0), (4, 1)} else -8.0]])]
+
+    monkeypatch.setattr(supersede_xenc, "_load", lambda: True)
+    monkeypatch.setattr(supersede_xenc, "_tok", Tokenizer())
+    monkeypatch.setattr(supersede_xenc, "_sess", Session())
+    monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: True)
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: vector)
+    monkeypatch.setattr("cognikernel.delta.supersede._XENC_MAX_CANDIDATES", 2)
+    monkeypatch.setattr("cognikernel.delta.supersede.descriptions_overlap", lambda *_: False)
+    monkeypatch.setattr("cognikernel.delta.supersede.subject_supersedes", lambda *_: False)
+
+    assert execute_merge(conn, "new", events[3:], use_cross_encoder=True, diagnostics_dir=tmp_path)["superseded"] == 2
+    assert calls == [(False, 3, 0), (False, 3, 1), (False, 4, 0), (False, 4, 1), (True, 4, 2)]
+    assert get_row(conn, "0")["superseded_by"] == events[3].id
+    assert get_row(conn, "1")["superseded_by"] == events[4].id
+    assert get_row(conn, "1")["supersede_reason"] == "cross_encoder"
+    assert get_row(conn, "2")["superseded_by"] is None
+    timing_file, = tmp_path.glob("merge-timing-*.jsonl")
+    record = json.loads(timing_file.read_text(encoding="utf-8"))
+    assert record["cross_encoder_prepared_pairs"] == 4
+    assert record["cross_encoder_reused_pairs"] == 3
+    assert record["cross_encoder_unused_pairs"] == 1
+
+
+_REPORT_PREFERENCES_SUPERSEDED = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="The cross-encoder treats query execution and preference storage as the same decision",
+)
+
+
+@pytest.mark.parametrize(("prior_queries", "include_preferences"), [
+    pytest.param(None, True, marks=_REPORT_PREFERENCES_SUPERSEDED, id="target-absent"),
+    pytest.param(
+        "We will use SQLite for report queries.",
+        True,
+        marks=_REPORT_PREFERENCES_SUPERSEDED,
+        id="target-and-preferences",
+    ),
+    pytest.param("We will use SQLite for report queries.", False, id="query-target"),
+    pytest.param(
+        "We decided to execute the usage report generator queries in SQLite.",
+        False,
+        id="paraphrased-query-target",
+    ),
+])
+def test_query_backend_change_only_supersedes_the_query_decision(
+    conn, monkeypatch, prior_queries, include_preferences
+):
+    from cognikernel.delta import supersede_xenc
+
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+    monkeypatch.setattr(supersede_xenc, "is_available", lambda: True)
+    monkeypatch.setattr(supersede_xenc, "deployed_min", lambda: 0.97)
+    # Both antecedents cleared the release model's score cutoff in raw replay.
+    monkeypatch.setattr(
+        supersede_xenc, "prob_supersedes_batch", lambda pairs, **_: [0.9748] * len(pairs)
+    )
+
+    previous = {}
+    if include_preferences:
+        previous["preferences"] = "We decided to store usage report generator preferences in SQLite."
+    if prior_queries:
+        previous["queries"] = prior_queries
+    old_evidence = store_evidence(conn, "proj1", "old", "transcript", "\n".join(previous.values()))
+    old_events = [
+        make_event(
+            session_id="old", content_hash=key, created_at=1000, evidence_id=old_evidence,
+            payload={"description": description, "authority": "user_stated"},
+        )
+        for key, description in previous.items()
+    ]
+    execute_merge(conn, "old", old_events, use_cross_encoder=True)
+
+    changed = "The usage report generator now uses DuckDB instead of SQLite for report queries."
+    new_evidence = store_evidence(conn, "proj1", "new", "transcript", changed)
+    incoming = make_event(
+        session_id="new", content_hash="change", created_at=2000, evidence_id=new_evidence,
+        payload={"description": changed, "authority": "user_stated"},
+    )
+    execute_merge(conn, "new", [incoming], use_cross_encoder=True)
+
+    links = conn.execute(
+        "SELECT content_hash FROM events WHERE session_id = 'old' AND superseded_by IS NOT NULL"
+    ).fetchall()
+    assert {row["content_hash"] for row in links} == ({"queries"} if prior_queries else set())
 
 
 # ── merge_event ───────────────────────────────────────────────────────────────
@@ -181,6 +485,43 @@ class TestExecuteMergeStats:
 # ── execute_merge — supersession ──────────────────────────────────────────────
 
 class TestExecuteMergeSupersession:
+    def test_schema_restatement_preserves_other_tables_and_same_table_edits_supersede(
+        self, conn, monkeypatch
+    ):
+        from cognikernel.extraction.hashing import compute_content_hash
+
+        monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+
+        def merge_schema(session, captured_at, columns):
+            evidence = store_evidence(conn, "proj1", session, "transcript", repr(columns))
+            events = []
+            for table, key_type in columns:
+                description = f"Primary key type ({table}): {key_type}"
+                events.append(make_event(
+                    session_id=session,
+                    evidence_id=evidence,
+                    created_at=captured_at,
+                    content_hash=compute_content_hash("DECISION", description),
+                    payload={
+                        "description": description,
+                        "subject": f"{table} primary key type",
+                        "provenance": "schema_ddl",
+                        "authority": "assistant_decided",
+                    },
+                ))
+            stats = execute_merge(conn, session, events)
+            return events, stats
+
+        (users, tasks), _ = merge_schema("initial", 1000, [("users", "UUID"), ("tasks", "UUID")])
+        _, restatement = merge_schema("restatement", 2000, [("users", "UUID")])
+        assert restatement["superseded"] == 0
+        assert get_row(conn, tasks.content_hash)["superseded_by"] is None
+
+        (replacement,), correction = merge_schema("correction", 3000, [("tasks", "BIGSERIAL")])
+        assert correction["superseded"] == 1
+        assert get_row(conn, tasks.content_hash)["superseded_by"] == replacement.id
+        assert get_row(conn, users.content_hash)["superseded_by"] is None
+
     def test_supersession_counted(self, conn: sqlite3.Connection) -> None:
         old = make_event(
             event_type="DECISION",
@@ -805,8 +1146,7 @@ class TestExecuteMergeReplayIdempotency:
     """A recovered job replays the SAME evidence slice (merge committed, but the
     worker was killed before the ingest cursor advanced). The merge must be a
     no-op on replay — no second ×0.92 decay tick, no extra mention_count bump.
-    The guard keys on event_provenance(raw_evidence_id), which is written inside
-    the merge transaction, so it witnesses only a fully-committed prior merge.
+    The receipt is keyed by raw evidence ID and commits with the merge effects.
     """
 
     def test_replay_same_evidence_is_skipped(self, conn: sqlite3.Connection) -> None:
@@ -893,16 +1233,31 @@ class TestExecuteMergeTransaction:
         assert row["stage"] == "delta.merge"
         assert "boom" in row["error_message"]
 
-    def test_exception_rolls_back_events(self, conn: sqlite3.Connection) -> None:
+    def test_exception_rolls_back_events_and_archival(self, conn: sqlite3.Connection) -> None:
+        from cognikernel.delta.decay import apply_decay_pass
+
+        stale = make_event(
+            content_hash="stale", session_id="old", weight=0.052,
+            payload={"description": "Use paper invoices for billing"},
+        )
+        insert_event(conn, stale)
         bad_event = make_event(content_hash="bad")
-        with patch(
-            "cognikernel.delta.merge._insert_or_update",
-            side_effect=RuntimeError("rollback test"),
-        ):
-            with pytest.raises(RuntimeError):
+        def abort_after_decay(*args):
+            apply_decay_pass(*args)
+            raise RuntimeError("rollback test")
+
+        with patch("cognikernel.delta.merge.apply_decay_pass", side_effect=abort_after_decay):
+            with pytest.raises(RuntimeError, match="rollback test"):
                 execute_merge(conn, "sess1", [bad_event])
-        count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        assert count == 0
+        assert get_row(conn, "bad") is None
+        row = get_row(conn, "stale")
+        assert (row["weight"], row["archived"], row["archived_at"]) == (0.052, 0, None)
+        assert conn.execute("SELECT COUNT(*) FROM session_decay_receipts").fetchone()[0] == 0
+
+        assert execute_merge(conn, "sess1", [bad_event])["archived"] == 1
+        row = get_row(conn, "stale")
+        assert row["archived_at"] is not None
+        assert conn.execute("SELECT COUNT(*) FROM session_decay_receipts").fetchone()[0] == 1
 
     def test_projection_invalidated_after_merge(self, conn: sqlite3.Connection) -> None:
         conn.execute(

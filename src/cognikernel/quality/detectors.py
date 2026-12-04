@@ -366,6 +366,12 @@ _DEFERRAL_RE = re.compile(
     "|".join(re.escape(m) for m in _DEFERRAL_MARKERS), re.IGNORECASE
 )
 
+_NEXT_THREAD_DECLARATION = re.compile(
+    r"^(?:open|start|queue)\s+(?:the\s+)?next\s+thread\s*[:—–]\s*(?P<topic>.+)$",
+    re.IGNORECASE,
+)
+_THREAD_TOPIC_WORDS = re.compile(r"\w+\s+\w+")
+
 # String literals rather than imports: `cognikernel.quality` is a leaf package
 # (see the "Quality is a leaf" contract in pyproject.toml), so it cannot import
 # the event-type or authority constants from extraction/storage. gate.py
@@ -374,9 +380,21 @@ _THREAD_OPEN = "THREAD_OPEN"
 _USER_STATED = "user_stated"
 
 
+def declares_next_thread(text: str) -> bool:
+    """Recognize an explicit next-thread declaration with a stated task."""
+    text = (text or "").strip()
+    if text.endswith("?"):
+        return False
+    declaration = _NEXT_THREAD_DECLARATION.match(text)
+    if declaration is None:
+        return False
+    topic = declaration["topic"]
+    return bool(_THREAD_TOPIC_WORDS.search(topic)) and not _BARE_PRONOUN_SUBJECT.match(topic)
+
+
 def describes_deferred_work(text: str) -> bool:
     """True when the text refers to future, queued or in-progress work."""
-    return bool(_DEFERRAL_RE.search(text or ""))
+    return bool(_DEFERRAL_RE.search(text or "")) or declares_next_thread(text)
 
 
 # ── D10: a thread that is a REFERENCE to a thread ────────────────────────────
@@ -477,7 +495,7 @@ def describes_future_session_handoff(text: str) -> bool:
     Strictly narrower than describes_deferred_work, and intentionally so —
     see the note above _HANDOFF_MARKERS for why the two must not be merged.
     """
-    return bool(_HANDOFF_RE.search(text or ""))
+    return bool(_HANDOFF_RE.search(text or "")) or declares_next_thread(text)
 
 
 def detect_bare_instruction_thread(

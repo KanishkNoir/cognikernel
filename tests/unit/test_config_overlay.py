@@ -167,6 +167,41 @@ def test_valid_config_reports_no_issues(tmp_path: Path, monkeypatch) -> None:
     assert cfg.extractor == "v2-broad"
 
 
+def test_invalid_values_fall_back_per_key_including_section_budgets(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("COGNIKERNEL_DIR", raising=False)
+    global_config = tmp_path / "global.toml"
+    global_config.write_text(
+        "codex_sync_enabled = false\ntoken_budget = 1800\n"
+        "[section_budgets]\nskeleton = 400\ndecisions = 200\n",
+        encoding="utf-8",
+    )
+    project = tmp_path / "proj"
+    (project / ".cognikernel").mkdir(parents=True)
+    (project / ".cognikernel" / "config.toml").write_text(
+        'codex_sync_enabled = "false"\nquery_time_injection = 1\n'
+        "token_budget = -100\nskeleton_budget = true\nquery_injection_max_tokens = 0\n"
+        "project_identity = false\n"
+        "[section_budgets]\nskeleton = -5\nsummary = 25\n",
+        encoding="utf-8",
+    )
+
+    cfg, issues = Config.load_with_issues(global_config, project_path=project)
+
+    assert cfg.codex_sync_enabled is False
+    assert cfg.query_time_injection is False
+    assert cfg.token_budget == 1800
+    assert cfg.skeleton_budget == Config().skeleton_budget
+    assert cfg.query_injection_max_tokens == 0
+    assert cfg.project_identity is None
+    assert cfg.section_budgets.skeleton == 400
+    assert cfg.section_budgets.decisions == 200
+    assert cfg.section_budgets.summary == 25
+    assert {msg.split(": invalid ")[1].split(" = ")[0] for msg in issues} == {
+        "codex_sync_enabled", "query_time_injection", "token_budget", "skeleton_budget",
+        "project_identity", "section_budgets.skeleton",
+    }
+
+
 def test_codex_keys_are_parsed(tmp_path: Path, monkeypatch) -> None:
     """Sprint L keys were documented on the dataclass but never parsed from TOML."""
     monkeypatch.delenv("COGNIKERNEL_DIR", raising=False)

@@ -62,6 +62,18 @@ uv run python -m cognikernel doctor --strict <a-real-project-path>   # optional:
 embedding model, symbol extraction, worker queue) is degraded — useful before a
 benchmark run so a silent gap doesn't get read as a result.
 
+The fresh-install CI job also checks the packaged upgrade and recovery flow.
+To run it locally with the candidate wheel installed, pass the `src` directory
+of the schema-22 checkout pinned in [CI](.github/workflows/ci.yml).
+
+```sh
+python .github/scripts/check_upgrade_recovery.py --legacy-src /path/to/schema-22/src
+```
+
+The check uses a temporary store. It waits for the legacy writer to exit before
+upgrading, then verifies the worker queue, Claude and Codex capture, recall, and
+the rebuilt sidecar.
+
 ## Beyond the gate: periodic external audit
 
 The gate catches regressions in *known* categories. It does not replace a

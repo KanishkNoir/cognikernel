@@ -120,7 +120,7 @@ def _label_prefix(description: str) -> str:
     return label
 
 
-def backfill_keys(conn, project_id: str) -> int:
+def backfill_keys(conn, project_id: str, *, commit: bool = True) -> int:
     """Lazily derive keys for pre-016 rows (decision_key IS NULL). Idempotent.
 
     Writes '' (not NULL) when derivation finds nothing, so a project is
@@ -145,5 +145,6 @@ def backfill_keys(conn, project_id: str) -> int:
             payload = {}
         updates.append((derive_decision_key(payload, r["event_type"]), r["id"]))
     conn.executemany("UPDATE events SET decision_key = ? WHERE id = ?", updates)
-    conn.commit()
+    if commit:
+        conn.commit()
     return len(updates)

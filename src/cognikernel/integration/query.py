@@ -16,7 +16,12 @@ import sqlite3
 from pathlib import Path
 
 from cognikernel.config import Config
-from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
+from cognikernel.storage.connection import (
+    get_connection,
+    get_db_path,
+    get_query_connection,
+    resolve_project_id,
+)
 from cognikernel.storage.migrations import run_migrations
 
 _MAX_DESC = 140
@@ -137,10 +142,12 @@ def _dense_rescue_scores(conn, diff_text: str, candidates: list[dict]) -> dict[i
         return {}
 
 
-def _resolve(project_path: str, config: Config | None) -> tuple[str, Path]:
+def _resolve(
+    project_path: str, config: Config | None, *, read_only: bool = False,
+) -> tuple[str, Path]:
     config = config or Config.load(project_path=project_path)
-    project_id = resolve_project_id(project_path, config)
-    return project_id, get_db_path(config, project_id)
+    project_id = resolve_project_id(project_path, config, read_only=read_only)
+    return project_id, get_db_path(config, project_id, create_parent=not read_only)
 
 
 def _lexical_recall(
@@ -522,11 +529,10 @@ def surface_prohibitions_for_edit(
 def recall_memory(project_path: str, query: str, limit: int = RECALL_LIMIT, config: Config | None = None) -> str:
     """Return prior decisions/constraints most relevant to `query`, ranked."""
     try:
-        project_id, db_path = _resolve(project_path, config)
+        project_id, db_path = _resolve(project_path, config, read_only=True)
         if not db_path.exists():
             return "No CogniKernel memory exists for this project yet."
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
+        with get_query_connection(db_path) as conn:
             hits = _recall_hits(conn, project_id, query, limit)
         if not hits:
             return f"No stored decisions relevant to: {query!r}"
@@ -544,11 +550,10 @@ def find_related_memory(project_path: str, query: str, limit: int = 8, config: C
     `find_related` (semantic neighbours ∪ symbol-graph-adjacent events).
     """
     try:
-        project_id, db_path = _resolve(project_path, config)
+        project_id, db_path = _resolve(project_path, config, read_only=True)
         if not db_path.exists():
             return "No CogniKernel memory exists for this project yet."
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
+        with get_query_connection(db_path) as conn:
             seeds = _recall_hits(conn, project_id, query, 1)
             if not seeds:
                 return f"No memory to relate to: {query!r}"

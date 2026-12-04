@@ -261,7 +261,7 @@ class TestUpdateWeight:
 # NOTE: the legacy `apply_weight_decay` (and its tests) were removed — it was
 # uncalled in production and archived protected types. The live decay behavior
 # is covered by tests/unit/delta/test_decay.py (apply_decay_pass) and
-# tests/unit/delta/test_merge.py (_apply_decay_inner via execute_merge).
+# tests/unit/delta/test_merge.py (apply_decay_pass via execute_merge).
 
 
 # ── get_events_for_projection ─────────────────────────────────────────────────

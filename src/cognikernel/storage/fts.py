@@ -14,10 +14,9 @@ fail-open: the table and triggers are created application-level (never in a
 numbered migration — a build without FTS5 must degrade, not brick every hook),
 and callers treat an absent index as "lexical axis unavailable".
 
-Liveness (archived / superseded) is filtered at query time by joining `events`
-— index rows are never deleted, consistent with the lossless principle. Sync is
-an AFTER INSERT trigger (+ a defensive AFTER UPDATE OF payload): event payloads
-are immutable after insert and events are never deleted, so this is complete.
+Liveness (archived / superseded) is filtered at query time by joining `events`.
+Insert and payload-update triggers keep the index in sync. Project reset clears
+the whole index, including any rows left behind by older versions of reset.
 """
 from __future__ import annotations
 
@@ -93,6 +92,15 @@ def fts_enabled(conn: sqlite3.Connection) -> bool:
         return row is not None and row[0] == "1"
     except Exception:
         return False
+
+
+def clear_fts_index(conn: sqlite3.Connection) -> None:
+    """Clear an existing index as part of the caller's project reset."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_fts'"
+    ).fetchone()
+    if exists:
+        conn.execute("DELETE FROM events_fts")
 
 
 def ensure_fts(conn: sqlite3.Connection) -> bool:

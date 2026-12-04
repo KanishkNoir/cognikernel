@@ -290,8 +290,50 @@ supersede_xenc._record_inference_error(2, RuntimeError("TOML override failure"))
         check = check_config(str(proj))
         assert check.ok
 
+    def test_config_reports_unused_diagnostic_overrides(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "data"))
+        project = tmp_path / "project"
+        local = project / ".cognikernel"
+        local.mkdir(parents=True)
+        (local / "config.toml").write_text(
+            "wal_warning_threshold_mb = 7\nquery_injection_threshold = 0.42\n", encoding="utf-8",
+        )
+        result = check_config(str(project))
+        assert result.ok
+        assert "unused overrides: wal_warning_threshold_mb, query_injection_threshold" in result.detail
+
 
 class TestDoctorStrict:
+    def test_reports_wrong_legacy_parent_registration_without_changing_it(self, tmp_path, monkeypatch, capsys):
+        import argparse
+
+        from cognikernel.integration.cli import _cmd_doctor
+        from cognikernel.integration.session import init_project
+        from cognikernel.storage.connection import resolve_project_id
+
+        root = tmp_path / "umbrella"
+        child = root / "independent"
+        child.mkdir(parents=True)
+        (root / ".git").mkdir()
+        monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "data"))
+        cfg = Config.load(project_path=child)
+        child_id = init_project(child, cfg)
+        db_path = get_db_path(cfg, child_id)
+        with get_connection(db_path) as conn, conn:
+            conn.execute("DELETE FROM meta WHERE key='project_registration'")
+            conn.execute("UPDATE meta SET value=? WHERE key='project_path'", (str(root),))
+
+        before = db_path.read_bytes(), db_path.stat().st_mtime_ns
+        assert resolve_project_id(child, cfg, read_only=True) == child_id
+        assert resolve_project_id(root, cfg, read_only=True) == hash_project_path(root)
+        with pytest.raises(SystemExit) as err:
+            _cmd_doctor(argparse.Namespace(project_path=str(root), strict=True))
+        assert err.value.code == 1
+        message = capsys.readouterr().err
+        assert "Legacy metadata" in message and child_id in message
+        assert (db_path.read_bytes(), db_path.stat().st_mtime_ns) == before
+        assert not (cfg.projects_dir / "_path_keys.json").exists()
+
     def _init(self, tmp_path: Path, monkeypatch):
         monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "data"))
         monkeypatch.setenv("COGNIKERNEL_DISABLE_AUTO_WARM", "1")

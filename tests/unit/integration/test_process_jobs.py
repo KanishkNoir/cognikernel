@@ -193,7 +193,7 @@ class TestCrashAndReplay:
             assert summary["skipped"] is True
             assert summary["processed"] == 0
         finally:
-            lock.unlink(missing_ok=True)
+            lock.close()
 
     def test_worker_lock_follows_configured_cognikernel_dir(self, tmp_path, monkeypatch):
         """Audit P2: the lock lives under the configured cognikernel_dir, never a
@@ -206,10 +206,11 @@ class TestCrashAndReplay:
         lock = _acquire_worker_lock("pidX", cognikernel_dir=cfg.cognikernel_dir)
         try:
             assert lock is not None
-            assert lock.parent == cfg.cognikernel_dir / "locks"
-            assert str(tmp_path / "data") in str(lock)
+            assert Path(lock.name).parent == cfg.cognikernel_dir / "locks"
+            assert str(tmp_path / "data") in lock.name
         finally:
-            lock.unlink(missing_ok=True)
+            if lock is not None:
+                lock.close()
 
     def test_capture_skips_when_no_new_content(self, tmp_path):
         """Gamma post-mortem F4: identical content after cursor advance must not

@@ -7,9 +7,9 @@ ingested while usage was summed once per transcript line, which inflated them
 only thing that stops them being averaged in silently with corrected ones.
 
 Mirrors tests/reliability/test_migration_021.py against 022's REAL SQL:
-  1. Crash mid-script -> rolls back cleanly -> a normal re-run reaches v22.
+  1. Crash mid-script -> rolls back cleanly -> a normal re-run reaches current schema.
   2. Existing rows are labelled legacy on upgrade; their token columns unchanged.
-  3. Two connections racing a v21 store both reach v22, no duplicate columns.
+  3. Two connections racing a v21 store both reach current schema, no duplicate columns.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import cognikernel.storage.migrations as migrations_module
+from cognikernel.config import EXPECTED_SCHEMA_VERSION
 from cognikernel.storage.connection import get_connection
 from cognikernel.storage.migrations import _MIGRATIONS_DIR, run_migrations
 
@@ -89,7 +90,7 @@ class TestCrashMidScript:
         assert version == "21"
         assert not partial, f"partial application survived: {partial}"
 
-    def test_subsequent_normal_run_reaches_v22(self, tmp_path: Path) -> None:
+    def test_subsequent_normal_run_reaches_current_schema(self, tmp_path: Path) -> None:
         db_path = _build_v21_store(tmp_path)
         corrupt_dir = self._corrupt_022_dir(tmp_path)
         conn = sqlite3.connect(str(db_path))
@@ -108,7 +109,7 @@ class TestCrashMidScript:
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             ).fetchone()[0]
             cols = set(_telemetry_columns(conn2))
-        assert version == "22"
+        assert version == str(EXPECTED_SCHEMA_VERSION)
         assert _NEW_COLUMNS <= cols
 
 
@@ -137,7 +138,7 @@ class TestLegacyRowsAreLabelled:
 
 
 class TestConcurrentOpen:
-    def test_two_connections_racing_both_reach_v22_without_error(self, tmp_path: Path) -> None:
+    def test_two_connections_racing_both_reach_current_schema(self, tmp_path: Path) -> None:
         db_path = _build_v21_store(tmp_path, name="race.db")
         # Warm WAL once first, exactly as `cognikernel init` does before any
         # concurrent access is possible (see test_migration_021.py).
@@ -169,6 +170,6 @@ class TestConcurrentOpen:
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             ).fetchone()[0]
             cols = _telemetry_columns(conn)
-        assert version == "22"
+        assert version == str(EXPECTED_SCHEMA_VERSION)
         dupes = {c for c in cols if cols.count(c) > 1}
         assert not dupes, f"duplicate columns from a double-applied migration: {dupes}"

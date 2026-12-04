@@ -16,16 +16,14 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cognikernel.quality.detectors import FRAGMENT_DEMOTE, MEMORY_META_DEMOTE
 from cognikernel.storage.events import Event, insert_event, insert_extraction_failure
 
 _log = logging.getLogger("cognikernel.extraction")
 
-# Per-call extractor selection set by extract_session(). None means "no explicit
-# selection" (fall back to the env var, then legacy). The COGNIKERNEL_EXTRACTOR env
-# var always wins over this so ops/tests can force a mode regardless of config.
+# Freeze the selected mode for the duration of each extraction.
 _EXTRACTOR_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "cognikernel_extractor_override", default=None
 )
@@ -45,6 +43,7 @@ class SessionMetadata:
     # and are dropped, which is the pre-existing behaviour. Supplying it is what
     # lets file mentions written as absolute paths become components.
     project_root: str | None = None
+    extraction_policy: dict | None = field(default=None, init=False, repr=False, compare=False)
 
 
 def extract_session(
@@ -70,14 +69,34 @@ def extract_session(
     from cognikernel.extraction.hashing import compute_content_hash
     from cognikernel.extraction.git_augment import extract_git_events, cross_reference_signals
 
-    token = _EXTRACTOR_OVERRIDE.set(extractor)
+    mode = select_extractor_mode(extractor)
+    token = _EXTRACTOR_OVERRIDE.set(mode)
     try:
-        return _extract_session_impl(
-            transcript, session_meta, git_diff,
+        session_meta.extraction_policy = {
+            "configured_mode": extractor or "legacy",
+            "requested_mode": mode,
+            "effective_mode": "legacy",
+        }
+        if mode not in {"legacy", "v1", "v2", "v1-broad", "v2-broad"}:
+            session_meta.extraction_policy["fallback"] = "unsupported_mode"
+        events = _extract_session_impl(
+            transcript, session_meta,
             tokenize, get_scanner, extract_events_from_matches,
             classify_event, compute_content_hash,
-            extract_git_events, cross_reference_signals,
         )
+        if git_diff:
+            try:
+                git_events = extract_git_events(
+                    git_diff, session_meta.project_id, session_meta.session_id
+                )
+                events = cross_reference_signals(events, git_events)
+                events.extend(git_events)
+            except Exception as exc:
+                _log.warning(
+                    "git augmentation failed",
+                    extra={"session_id": session_meta.session_id, "error": str(exc)},
+                )
+        return events
     finally:
         _EXTRACTOR_OVERRIDE.reset(token)
 
@@ -85,14 +104,11 @@ def extract_session(
 def _extract_session_impl(
     transcript: str,
     session_meta: SessionMetadata,
-    git_diff,
     tokenize,
     get_scanner,
     extract_events_from_matches,
     classify_event,
     compute_content_hash,
-    extract_git_events,
-    cross_reference_signals,
 ) -> list[Event]:
     transcript = _apply_size_limits(transcript, session_meta)
     events: list[Event] = []
@@ -102,32 +118,37 @@ def _extract_session_impl(
     try:
         from cognikernel.extraction.file_mentions import extract_file_mention_events
         from cognikernel.extraction.normalize import normalize_description
-        from cognikernel.extraction.patterns import scan_patterns
+        from cognikernel.extraction.patterns import extract_table_prefixes, scan_patterns
         from cognikernel.extraction.sanitize import sanitize_description
         from cognikernel.extraction.windowing import extract_co_captures
         sentences = tokenize(transcript)
 
-        # #41 — capture schema decisions stated in DDL code blocks (which
-        # sanitize strips) before they're lost; keyed canonically by
-        # schema_decisions so latest-wins reconciles them. Mode-independent:
-        # extended into whichever path returns. Fail-open → [].
+        # Capture structured facts from code and tables before prose filtering.
+        # Both extraction paths include them, regardless of model availability.
         from cognikernel.extraction.schema_decisions import extract_schema_decisions
-        schema_events = extract_schema_decisions(sentences, session_meta)
+        structured_events = extract_schema_decisions(sentences, session_meta)
+        structured_events.extend(
+            extract_table_prefixes(sentences, session_meta.project_id, session_meta.session_id)
+        )
 
         # Broad mode: the head classifies EVERY prose sentence — high-recall candidate
         # gen + high-precision learned filter. v1-broad uses the frozen head; v2-broad
         # uses the SetFit fine-tuned head (salience_v2). Gated behind COGNIKERNEL_EXTRACTOR.
-        if _extractor_mode() in ("v1-broad", "v2-broad"):
+        mode = _extractor_mode()
+        if mode in ("v1-broad", "v2-broad"):
             head = _head_module()
             if head.is_available():
                 broad = _extract_via_head(sentences, session_meta, head)
                 if broad is not None:
+                    _record_head_policy(session_meta, mode, head)
                     broad.extend(extract_file_mention_events(
                         sentences, session_meta.project_id, session_meta.session_id,
                         project_root=session_meta.project_root))
-                    broad.extend(schema_events)
+                    broad.extend(structured_events)
                     return broad
-                _log.info("salience head unavailable — falling back to legacy")
+                session_meta.extraction_policy["fallback"] = "head_inference_unavailable"
+            else:
+                session_meta.extraction_policy["fallback"] = "head_unavailable"
 
         matches   = get_scanner().scan(sentences, transcript)
         raw       = extract_events_from_matches(
@@ -165,8 +186,16 @@ def _extract_session_impl(
         # and re-assigns the type. Falls back to the keyword classifier if the
         # head/model is unavailable, so extraction never breaks.
         classified = None
-        if _use_head_extractor():
-            classified = _filter_and_retype_with_head(combined)
+        if mode in ("v1", "v2"):
+            head = _head_module()
+            if head.is_available():
+                classified = _filter_and_retype_with_head(combined, head)
+                if classified is not None:
+                    _record_head_policy(session_meta, mode, head)
+                else:
+                    session_meta.extraction_policy["fallback"] = "head_inference_unavailable"
+            else:
+                session_meta.extraction_policy["fallback"] = "head_unavailable"
         if classified is None:
             classified = [classify_event(e) for e in combined]
         from cognikernel.extraction.triple import augment_with_triple
@@ -186,33 +215,19 @@ def _extract_session_impl(
             project_root=session_meta.project_root,
         )
         events.extend(mention_events)
-        events.extend(schema_events)
+        events.extend(structured_events)
     except Exception as exc:
         # Propagate (M4): swallowing here acked the job through COMPLETED with
         # zero events — a genuinely broken extractor silently lost every
         # session's memory and the EXTRACTOR_BUG dead-letter class could never
         # fire. The evidence is durable; callers fail_job() and the job becomes
-        # replayable once the bug is fixed. Git augmentation below stays
+        # replayable once the bug is fixed. Git augmentation stays
         # fail-open — it is auxiliary signal, not the session's memory.
         _log.error(
             "transcript extraction failed",
             extra={"session_id": session_meta.session_id, "error": str(exc)},
         )
         raise
-
-    # ── Git augmentation ──────────────────────────────────────────────────────
-    if git_diff:
-        try:
-            git_events = extract_git_events(
-                git_diff, session_meta.project_id, session_meta.session_id
-            )
-            events = cross_reference_signals(events, git_events)
-            events.extend(git_events)
-        except Exception as exc:
-            _log.warning(
-                "git augmentation failed",
-                extra={"session_id": session_meta.session_id, "error": str(exc)},
-            )
 
     return events
 
@@ -234,13 +249,14 @@ def _extractor_mode() -> str:
     fine-tuned head (salience_v2). Plain modes filter legacy candidates; -broad
     classifies all sentences.
     """
+    return _EXTRACTOR_OVERRIDE.get() or select_extractor_mode(None)
+
+
+def select_extractor_mode(configured: str | None) -> str:
     env = os.environ.get("COGNIKERNEL_EXTRACTOR")
     if env:
         return env.lower()
-    override = _EXTRACTOR_OVERRIDE.get()
-    if override:
-        return override.lower()
-    return "legacy"
+    return configured.lower() if configured else "legacy"
 
 
 def _head_module():
@@ -252,11 +268,13 @@ def _head_module():
     return salience
 
 
-def _use_head_extractor() -> bool:
-    """True for filter mode (v1/v2) when the selected head is available."""
-    if _extractor_mode() not in ("v1", "v2"):
-        return False
-    return _head_module().is_available()
+def _record_head_policy(meta: SessionMetadata, mode: str, head) -> None:
+    fingerprint = getattr(head, "loaded_fingerprints", None)
+    meta.extraction_policy.update(
+        effective_mode=mode,
+        artifacts=fingerprint() if fingerprint is not None else {},
+        context_input=getattr(head, "expects_context", lambda: False)(),
+    )
 
 
 _MIN_CONTENT_WORDS = 4
@@ -282,6 +300,7 @@ _FRAG_DEMOTE = FRAGMENT_DEMOTE     # context-dependent fragments (J5.2), stored 
 # token requirement so bare prose with a leading clause-colon doesn't qualify.
 _VALUEISH_RE = re.compile(r"\d|\btrue\b|\bfalse\b|\benabled\b|\bdisabled\b|\bnone\b|\balways\b|\bnever\b", re.I)
 _LABEL_FACT_CONF = 0.45  # modest: deterministic floor, below head-confident events
+_NEXT_THREAD_CONF = 0.45
 
 # Labels that frame a reply or report a status rather than name a setting.
 # "ANSWER: dead | 14 days" and "Verified: 13/13 tests pass" have the label-value
@@ -309,9 +328,13 @@ def is_label_value_fact(desc: str) -> bool:
 
 def _classify_head_batch(head, texts: list[str]):
     batch_classifier = getattr(head, "classify_scored_batch", None)
-    scores = batch_classifier(texts) if callable(batch_classifier) else [
-        head.classify_scored(text) for text in texts
-    ]
+    try:
+        scores = batch_classifier(texts) if callable(batch_classifier) else [
+            head.classify_scored(text) for text in texts
+        ]
+    except Exception as exc:
+        _log.warning("head.inference_failed: %s", type(exc).__name__)
+        return [None] * len(texts)
     if len(scores) != len(texts):
         raise RuntimeError("salience head returned a different number of scores than inputs")
     return scores
@@ -333,6 +356,7 @@ def _extract_via_head(sentences: list, session_meta: SessionMetadata, head=None)
     from cognikernel.extraction.sanitize import is_context_dependent_fragment, sanitize_description
     from cognikernel.extraction.triple import augment_with_triple
     from cognikernel.extraction.windowing import _is_structural_label
+    from cognikernel.quality.detectors import declares_next_thread, is_memory_meta
 
     # P2: a context-trained head is fed "[role] prev || current"; a bare head gets
     # the sentence alone. The head declares its format so the two can't be mixed.
@@ -360,14 +384,22 @@ def _extract_via_head(sentences: list, session_meta: SessionMetadata, head=None)
         head_inputs.append(head_input)
 
     scores = _classify_head_batch(head, head_inputs)
+    if session_meta.extraction_policy is not None:
+        session_meta.extraction_policy["scored_inputs"] = sum(
+            bool(text.strip()) and score is not None for text, score in zip(head_inputs, scores)
+        )
     for (s, desc), scored in zip(candidates, scores):
         if scored is None:
             return None
         label, conf = scored
+        rescued_handoff = False
         if label == "NOISE":
-            # Deterministic label-value backstop (see _VALUEISH_RE and
-            # _FRAMING_LABELS above).
-            if is_label_value_fact(desc):
+            # An explicit user declaration establishes a thread even when the
+            # head drops the sentence. Keep its named task and speaker.
+            if s.role == "user" and declares_next_thread(desc):
+                label, conf = "THREAD_OPEN", _NEXT_THREAD_CONF
+                rescued_handoff = True
+            elif is_label_value_fact(desc):
                 label, conf = "DECISION", _LABEL_FACT_CONF
             else:
                 continue
@@ -385,10 +417,9 @@ def _extract_via_head(sentences: list, session_meta: SessionMetadata, head=None)
         if chash in seen:
             continue
         seen.add(chash)
-        from cognikernel.quality.detectors import is_memory_meta
-
         is_meta = is_memory_meta(desc)
-        prov = provenance + ("+meta" if is_meta else "") + ("+frag" if is_frag else "")
+        prov = (provenance + ("+explicit_handoff" if rescued_handoff else "")
+                + ("+meta" if is_meta else "") + ("+frag" if is_frag else ""))
         weight = conf * (_META_DEMOTE if is_meta else 1.0) * (_FRAG_DEMOTE if is_frag else 1.0)
         ev = Event(
             project_id=session_meta.project_id,
@@ -433,10 +464,11 @@ def _filter_and_retype_with_head(events: list[Event], head=None) -> list[Event] 
         head_inputs.append(head_input)
 
     scores = _classify_head_batch(head, head_inputs)
+    if any(scored is None for scored in scores):
+        return None
     for e, scored in zip(events, scores):
         desc = e.payload.get("description", "")
-        if scored is None:
-            return None  # model dropped out — signal legacy fallback
+        assert scored is not None
         label, conf = scored
         if label == "NOISE":
             continue

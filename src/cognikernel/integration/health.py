@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cognikernel.config import EXPECTED_SCHEMA_VERSION, Config
+from cognikernel.storage.migrations import NewerSchemaError, read_schema_version, require_supported_schema
 
 
 @dataclass
@@ -38,21 +39,35 @@ def check_config(project_path: str | None) -> HealthCheck:
     """
     from cognikernel.config import Config
     try:
-        _, issues = Config.load_with_issues(project_path=project_path)
+        config, issues = Config.load_with_issues(project_path=project_path)
     except Exception as exc:
         return HealthCheck("config", False, f"config load failed ({exc})")
     if issues:
         return HealthCheck("config", False, "; ".join(issues))
-    return HealthCheck("config", True, "global + project config parse clean")
+    defaults = Config()
+    unused = [
+        name for name, field in [
+            ("wal_warning_threshold_mb", "wal_warning_threshold_bytes"),
+            ("query_injection_threshold", "query_injection_threshold"),
+        ]
+        if getattr(config, field) != getattr(defaults, field)
+    ]
+    detail = "global + project config parse clean"
+    if unused:
+        detail += " · unused overrides: " + ", ".join(unused)
+    return HealthCheck("config", True, detail)
 
 
 def check_schema_version(conn: sqlite3.Connection) -> HealthCheck:
     try:
-        v = int(conn.execute(
-            "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()[0])
+        v = read_schema_version(conn)
+        require_supported_schema(v)
+    except NewerSchemaError as exc:
+        return HealthCheck("schema", False, str(exc))
     except Exception as exc:
         return HealthCheck("schema", False, f"schema_version unreadable ({exc})")
+    if v is None:
+        return HealthCheck("schema", False, "schema_version missing")
     if v == EXPECTED_SCHEMA_VERSION:
         return HealthCheck("schema", True, f"v{v} (current)")
     return HealthCheck(
@@ -158,10 +173,20 @@ def check_salience_head(config: Config) -> HealthCheck:
     "the config asked for the fine-tuned path" and "it's actually running"
     is visible instead of silently falling back to legacy.
     """
-    if config.extractor not in ("v2", "v2-broad"):
+    from cognikernel.extraction.pipeline import select_extractor_mode
+    from cognikernel.utils.model_artifacts import describe_model_fingerprints, file_sha256, model_fingerprints
+
+    mode = select_extractor_mode(config.extractor)
+    if mode in ("v1", "v1-broad"):
+        from cognikernel.extraction import salience
+        if not salience._HEAD_PATH.is_file() or not _encoder_engine_available():
+            return HealthCheck("salience_head", True, f"{mode} unavailable — extraction falls back to legacy")
+        digest = file_sha256(salience._HEAD_PATH)
+        return HealthCheck("salience_head", True, f"{mode} installed · head.npz sha256={digest or 'unverified'}")
+    if mode not in ("v2", "v2-broad"):
         return HealthCheck(
             "salience_head", True,
-            f"not requested (extractor={config.extractor!r}) — legacy keyword path active",
+            f"not requested (extractor={mode!r}) — legacy keyword path active",
         )
     try:
         from cognikernel.extraction import salience_v2
@@ -174,8 +199,14 @@ def check_salience_head(config: Config) -> HealthCheck:
         and (body_dir / "body.onnx").exists()
         and (body_dir / "tokenizer.json").exists()
     )
-    if artifacts_ok and engine_ok:
-        return HealthCheck("salience_head", True, f"installed, loads from {body_dir}")
+    if artifacts_ok:
+        body = describe_model_fingerprints("salience_v2", model_fingerprints(body_dir, refresh=True))
+        if engine_ok:
+            digest = file_sha256(salience_v2._HEAD_PATH)
+            return HealthCheck(
+                "salience_head", True,
+                f"{mode} installed, loads from {body_dir} · {body} · head.npz sha256={digest or 'unverified'}",
+            )
     if not artifacts_ok:
         return HealthCheck(
             "salience_head", True,
@@ -186,7 +217,7 @@ def check_salience_head(config: Config) -> HealthCheck:
     return HealthCheck(
         "salience_head", True,
         "weights present but onnxruntime/tokenizers not installed — extraction "
-        "falls back to legacy (run `uv sync --extra embedding`)",
+        f"falls back to legacy (run `uv sync --extra embedding`) · {body}",
     )
 
 
@@ -204,21 +235,33 @@ def check_supersession_head(config: Config) -> HealthCheck:
         )
     try:
         from cognikernel.delta import supersede_xenc
+        from cognikernel.delta.supersede import cross_encoder_operating_point
+        from cognikernel.utils.model_artifacts import describe_model_fingerprints, model_fingerprints
     except Exception as exc:
         return HealthCheck("supersession_head", False, f"module import failed ({exc})")
     engine_ok = _encoder_engine_available()
     body_dir = supersede_xenc._body_dir()
     artifacts_ok = (body_dir / "body.onnx").exists() and (body_dir / "tokenizer.json").exists()
+    if artifacts_ok:
+        digests = model_fingerprints(body_dir, cross_encoder=True, refresh=True)
+        fingerprint = describe_model_fingerprints("supersession_xenc", digests)
     if artifacts_ok and engine_ok:
         inference_error = supersede_xenc.last_inference_error(config.cognikernel_dir)
         if inference_error:
             return HealthCheck(
                 "supersession_head", False,
                 f"installed at {body_dir}, but recent batch inference failed "
-                f"({inference_error})",
+                f"({inference_error}) · {fingerprint}",
             )
-        threshold_note = "" if (body_dir / "threshold.json").exists() else " (default threshold, no threshold.json)"
-        return HealthCheck("supersession_head", True, f"installed, loads from {body_dir}{threshold_note}")
+        try:
+            _, deployed_min = supersede_xenc.read_thresholds(body_dir)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return HealthCheck("supersession_head", False, f"threshold file invalid ({exc}) · {fingerprint}")
+        minimum = cross_encoder_operating_point(deployed_min)
+        return HealthCheck(
+            "supersession_head", True,
+            f"installed, loads from {body_dir} · deployed minimum {minimum:g} · {fingerprint}",
+        )
     if not artifacts_ok:
         return HealthCheck(
             "supersession_head", True,
@@ -229,7 +272,7 @@ def check_supersession_head(config: Config) -> HealthCheck:
     return HealthCheck(
         "supersession_head", True,
         "weights present but onnxruntime/tokenizers not installed — supersession "
-        "falls back to the lexical+cosine gate (run `uv sync --extra embedding`)",
+        f"falls back to the lexical+cosine gate (run `uv sync --extra embedding`) · {fingerprint}",
     )
 
 

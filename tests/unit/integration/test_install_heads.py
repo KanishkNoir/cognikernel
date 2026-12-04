@@ -89,6 +89,30 @@ class TestLocalSource:
         _cmd_install_heads(_args(source=str(src)))
         dest = isolated / "cognikernel" / "models" / "salience_v2"
         assert (dest / "body.onnx").read_bytes() == b"onnx-bytes"
+        from cognikernel.utils.model_artifacts import model_fingerprints, release_match
+
+        recorded = model_fingerprints(dest)
+        assert recorded["body.onnx"] == hashlib.sha256(b"onnx-bytes").hexdigest()
+        assert release_match("salience_v2", recorded) == "custom"
+
+        (dest / "body.onnx").write_bytes(b"replacement model")
+        assert "body.onnx" not in model_fingerprints(dest)
+        assert model_fingerprints(dest, refresh=True)["body.onnx"] == hashlib.sha256(b"replacement model").hexdigest()
+
+    def test_fingerprints_recognize_pinned_release(self, isolated, monkeypatch):
+        from cognikernel.utils.model_artifacts import model_fingerprints, release_match
+
+        sample = b"pinned-fixture"
+        checksums = [(asset, name, hashlib.sha256(sample).hexdigest())
+                     for asset, name, _ in _HEADS_RELEASE_ASSETS["salience_v2"]]
+        monkeypatch.setitem(_HEADS_RELEASE_ASSETS, "salience_v2", checksums)
+        exported = isolated / "export"
+        exported.mkdir()
+        for _, name, _ in checksums:
+            (exported / name).write_bytes(sample)
+        _cmd_install_heads(_args(source=str(exported)))
+        dest = isolated / "cognikernel" / "models" / "salience_v2"
+        assert release_match("salience_v2", model_fingerprints(dest)) == "release-pinned"
 
 
 class TestDownloadHeadAsset:

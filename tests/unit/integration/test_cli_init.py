@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -134,6 +138,126 @@ def test_init_preserves_existing_settings_keys(
     assert settings["customUserKey"] == "should_survive"
     # And the new artifacts are present too.
     assert "Read" in {e["matcher"] for e in settings["hooks"]["PostToolUse"]}
+
+
+def test_init_merges_existing_mcp_and_uses_the_current_interpreter(init_args, monkeypatch):
+    project = Path(init_args.project_path)
+    mcp_path = project / ".mcp.json"
+    other = {"type": "stdio", "command": "example-tool", "args": []}
+    mcp_path.write_text(json.dumps({"extension": "keep", "mcpServers": {"other": other}}))
+    interpreter = (project / "python environment" / "python").as_posix()
+    monkeypatch.setattr(sys, "executable", interpreter)
+
+    _cmd_init(init_args)
+    first = mcp_path.read_bytes()
+    _cmd_init(init_args)
+    assert mcp_path.read_bytes() == first
+
+    mcp = json.loads(first)
+    assert mcp["extension"] == "keep"
+    assert mcp["mcpServers"]["other"] == other
+    assert mcp["mcpServers"]["cognikernel"] == {
+        "type": "stdio", "command": interpreter, "args": ["-m", "cognikernel", "mcp-serve"],
+    }
+    settings = json.loads((project / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert settings["enabledMcpjsonServers"] == ["cognikernel"]
+    assert settings.get("enableAllProjectMcpServers") is not True
+    command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert shlex.split(command) == [interpreter, "-m", "cognikernel", "hook-stop"]
+
+
+def test_registered_claude_server_processes_queued_capture(tmp_path):
+    from cognikernel.integration.session import session_capture
+    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
+    from cognikernel.storage.jobs import get_job
+
+    project = tmp_path / "project with spaces"
+    project.mkdir()
+    mcp_path = project / ".mcp.json"
+    mcp_path.write_text('{"mcpServers":{"other":{"command":"other-tool"}}}', encoding="utf-8")
+    config_path = project / ".cognikernel" / "config.toml"
+    config_path.parent.mkdir()
+    config_path.write_text("codex_sync_enabled = false\n", encoding="utf-8")
+    _cmd_init(argparse.Namespace(project_path=str(project), no_warm=True))
+    server = json.loads(mcp_path.read_text(encoding="utf-8"))["mcpServers"]["cognikernel"]
+
+    config = Config.load(project_path=project)
+    db_path = get_db_path(config, resolve_project_id(project, config))
+    raw = json.dumps({"type": "user", "message": {
+        "content": "We decided to use SQLite for the invoice archive."
+    }}) + "\n"
+    job_id = session_capture(project, "fixture", raw, config=config)["job_id"]
+    with get_connection(db_path) as conn:
+        assert get_job(conn, job_id).state == "queued"
+
+    with subprocess.Popen(
+        [server["command"], *server["args"]], cwd=project,
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline and process.poll() is None:
+                with get_connection(db_path) as conn:
+                    if get_job(conn, job_id).state == "completed":
+                        break
+                time.sleep(0.2)
+        finally:
+            process.kill()
+            _, diagnostics = process.communicate(timeout=10)
+    with get_connection(db_path) as conn:
+        assert get_job(conn, job_id).state == "completed", diagnostics.decode(errors="replace")
+        claim = conn.execute("SELECT payload FROM events").fetchone()
+        assert "SQLite" in json.loads(claim["payload"])["description"]
+
+
+@pytest.mark.parametrize("custom", [
+    {"type": "stdio", "command": "custom-worker", "args": ["serve"]},
+    {"type": "stdio", "command": "/chosen/python", "args": ["-m", "cognikernel", "mcp-serve"],
+     "env": {"SERVICE_MODE": "custom"}},
+])
+def test_init_preserves_custom_mcp_registration_and_user_approvals(init_args, capsys, custom):
+    project = Path(init_args.project_path)
+    mcp_path = project / ".mcp.json"
+    original = json.dumps({"mcpServers": {"cognikernel": custom}}).encode()
+    mcp_path.write_bytes(original)
+    settings_path = project / ".claude" / "settings.json"
+    settings_path.parent.mkdir()
+    settings_path.write_text(json.dumps({
+        "enableAllProjectMcpServers": False, "enabledMcpjsonServers": ["other"],
+        "disabledMcpjsonServers": ["cognikernel"], "autoMemoryEnabled": True,
+    }))
+
+    _cmd_init(init_args)
+
+    assert mcp_path.read_bytes() == original
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert settings["enableAllProjectMcpServers"] is False
+    assert settings["enabledMcpjsonServers"] == ["other"]
+    assert settings["disabledMcpjsonServers"] == ["cognikernel"]
+    assert settings["autoMemoryEnabled"] is True
+    assert "custom" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("relative_path", "invalid"), [
+    (".claude/settings.json", '{"userRule": "keep",}'),
+    (".claude/settings.json", '{"hooks": {"Stop": "broken"}}'),
+    (".mcp.json", '{"mcpServers": []}'),
+    (".codex/config.toml", "[unclosed"),
+])
+def test_init_rejects_malformed_configuration_before_writing(init_args, relative_path, invalid, capsys):
+    project = Path(init_args.project_path)
+    target = project / relative_path
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(invalid, encoding="utf-8")
+    before = {p.relative_to(project): p.read_bytes() for p in project.rglob("*") if p.is_file()}
+
+    with pytest.raises(SystemExit) as exc:
+        _cmd_init(init_args)
+
+    assert exc.value.code == 1
+    assert target.name in capsys.readouterr().err
+    assert {p.relative_to(project): p.read_bytes() for p in project.rglob("*") if p.is_file()} == before
+    assert not Config.load(project_path=project).projects_dir.exists()
 
 
 def test_init_preserves_user_hooks_and_rewrites_ck_hooks(

@@ -31,6 +31,78 @@ from cognikernel.storage.events import Event
 class TestFindSuperseded:
     """Hybrid finder: semantic + temporal + authority gates over lexical OR."""
 
+    def test_cross_encoder_only_scores_eligible_pairs_in_the_original_shortlist(self, conn, monkeypatch):
+        np = pytest.importorskip("numpy")
+        from cognikernel.delta import supersede, supersede_xenc
+        from cognikernel.storage.evidence import store_evidence
+
+        evidence_id = store_evidence(conn, "proj1", "s", "transcript", "shared evidence")
+        incoming = make_event(
+            content_hash="incoming", created_at=2000, evidence_id=evidence_id,
+            payload={"description": "Use Postgres for the durable billing archive.",
+                     "authority": "assistant_decided"},
+        )
+        cases = [
+            ("newer", "Use newer storage for the durable billing archive.", {"created_at": 3000}),
+            ("same-evidence", "Use snapshots for the durable billing archive.", {"evidence_id": evidence_id}),
+            ("higher-authority", "Use replicas for the durable billing archive.", {"authority": "user_stated"}),
+            ("no-cofire", "Compress static web assets.", {}),
+            ("eligible", "Use SQLite for the durable billing archive.", {}),
+            ("below-cap", "Use MySQL for the durable billing archive.", {}),
+        ]
+        ids = {}
+        vectors = {}
+        for rank, (name, description, overrides) in enumerate(cases):
+            values = dict(overrides)
+            authority = values.pop("authority", "assistant_decided")
+            values.setdefault("created_at", 1000)
+            ids[name] = seed_event(
+                conn, content_hash=name, payload={"description": description, "authority": authority}, **values,
+            )
+            vectors[ids[name]] = np.array([1 - rank / 10, 0], dtype="float32")
+
+        monkeypatch.setattr(supersede, "_XENC_MAX_CANDIDATES", 5)
+        monkeypatch.setattr(supersede, "descriptions_overlap", lambda *_: False)
+        monkeypatch.setattr(supersede, "subject_supersedes", lambda *_: False)
+        monkeypatch.setattr("cognikernel.embedding.store.load_embeddings", lambda *_: vectors)
+        monkeypatch.setattr(supersede_xenc, "is_available", lambda: True)
+        monkeypatch.setattr(supersede_xenc, "deployed_min", lambda: 0.97)
+        scored = []
+
+        def score(pairs):
+            scored.extend(pairs)
+            return [0.99] * len(pairs)
+
+        monkeypatch.setattr(supersede_xenc, "prob_supersedes_batch", score)
+        result = find_superseded(
+            conn, incoming, use_embeddings=False, use_cross_encoder=True, with_reasons=True,
+            query_embedding=np.array([1, 0], dtype="float32"),
+        )
+        assert scored == [(incoming.payload["description"], cases[4][1])]
+        assert result == [(ids["eligible"], "cross_encoder")]
+
+    @pytest.mark.parametrize("event_type", ["DECISION", "THREAD_OPEN"])
+    def test_models_are_not_touched_if_only_non_model_gates_can_decide(
+        self, conn, event_type,
+    ):
+        thread_scoped = event_type == "THREAD_OPEN"
+        existing = seed_event(
+            conn, event_type=event_type, session_id="s", content_hash="existing",
+            created_at=1000 if thread_scoped else 3000,
+            payload={"description": "Use SQLite for the durable billing archive."},
+        )
+        new = make_event(
+            event_type=event_type, session_id="s", content_hash="incoming", created_at=2000,
+            payload={"description": "Use Postgres for the durable billing archive."},
+        )
+        with patch("cognikernel.embedding.model.embed_text") as embed, \
+             patch("cognikernel.delta.supersede_xenc.is_available") as available:
+            result = find_superseded(conn, new, use_cross_encoder=True, with_reasons=True)
+
+        embed.assert_not_called()
+        available.assert_not_called()
+        assert result == ([(existing, "thread_recency")] if thread_scoped else [])
+
     def test_lexical_match_with_gates(self, conn: sqlite3.Connection) -> None:
         old_id = seed_event(
             conn, content_hash="h_old", created_at=1000,
@@ -567,7 +639,7 @@ def _naive_overlap(a: str, b: str) -> bool:
 
 
 class TestDescriptionsOverlapPruneIsExact:
-    """The length-bound prune must never change the overlap result."""
+    """Check the bounded predicate against full distance and the legacy length guard."""
 
     _PAIRS = [
         ("Use SQLite for local storage", "Use SQLite for local storage"),      # identical
@@ -576,13 +648,25 @@ class TestDescriptionsOverlapPruneIsExact:
         ("Never log secrets", "Never ever log any secrets to disk anywhere"),  # length-disparate
         ("auth", "authentication subsystem rewrite end to end"),               # short vs long
         ("", "Use SQLite"),                                                    # empty
+        ("  ", ""),                                                           # both normalize to empty
         ("Redis Streams for the queue", "Use Redis Streams for the queue"),    # near, prefixed
+        ("abcdefghijklmnopqrst", "abcXXXghijklmnopqrst"),                    # 3 substitutions / 20
+        ("abcdefghijklmnopqrst", "abcXXXXhijklmnopqrst"),                   # 4 substitutions / 20
+        ("abcdefghijklmnopqrst", "bcdefhijklmnopqst"),                       # 3 deletions / 20
+        ("abcdefghijklmnopqrst", "abcXdefghijklmnoqrst"),                   # insertion and deletion
+        ("ÖÄİ!abcdefghijklmno", "öäi\u0307?abcdefghijklmno"),                # lowercasing expands İ
     ]
 
     @pytest.mark.parametrize("a,b", _PAIRS)
     def test_matches_naive(self, a: str, b: str) -> None:
         assert descriptions_overlap(a, b) == _naive_overlap(a, b)
         assert descriptions_overlap(b, a) == _naive_overlap(b, a)  # symmetric
+
+    def test_keeps_the_original_length_guard_before_lowercasing(self) -> None:
+        a, b = "İ" * 10, "i\u0307" * 10
+        assert levenshtein_normalized(a, b) == 0.0
+        assert not descriptions_overlap(a, b)
+        assert not descriptions_overlap(b, a)
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────

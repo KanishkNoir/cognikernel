@@ -299,6 +299,7 @@ def _explain(conn: sqlite3.Connection, event: Event, order: dict[str, SessionPos
                 "captured_at": row["captured_at"],
                 "session": _session(order, row["session_id"]),
                 "extractor_version": row["extractor_version"],
+                "policy": row["policy"],
                 "matched_phrase": row["matched_phrase"],
                 "sentence_index": row["sentence_index"],
                 "window_start": row["window_start"],
@@ -431,6 +432,36 @@ def _render_one(claim: dict[str, Any]) -> str:
         offsets = ("sentence offsets recorded" if any(p["offsets_recorded"] for p in claim["provenance"])
                    else "sentence offsets not recorded by this extractor")
         lines.append(_line("extraction", f"{', '.join(extractors)} · {offsets}"))
+        details = {}
+        for observation in claim["provenance"]:
+            policy = observation.get("policy")
+            if policy is None:
+                details["effective policy not recorded for some evidence"] = None
+                continue
+            extractor = policy.get("extractor", {})
+            description = f"{policy.get('input_format', 'unknown input')} · {extractor.get('effective_mode', 'unknown')}"
+            if extractor.get("fallback"):
+                fallback = extractor["fallback"].replace("_", " ")
+                description += f" ({extractor.get('requested_mode', 'unknown')} requested, {fallback})"
+            merge = policy.get("merge", {})
+            if merge.get("semantic_used"):
+                description += f" · cosine ≥ {merge.get('semantic_min')}"
+            cross_encoder = merge.get("cross_encoder", {})
+            if cross_encoder.get("scored_pairs"):
+                description += f" · cross-encoder ≥ {cross_encoder.get('min_probability')}"
+                description += f", Jaccard ≥ {cross_encoder.get('min_jaccard')}"
+                if cross_encoder.get("unscored_pairs") or cross_encoder.get("errors"):
+                    description += " (partial)"
+            elif cross_encoder.get("requested"):
+                reason = "unavailable" if cross_encoder.get("available") is False else "no scores"
+                description += f" · cross-encoder {reason}"
+            for label, observed in (("salience", extractor), ("cross-encoder", cross_encoder)):
+                if "artifacts" in observed:
+                    artifacts = observed["artifacts"]
+                    digests = ", ".join(f"{name} {digest[:12]}" for name, digest in sorted(artifacts.items()))
+                    description += f" · {label} SHA-256 {digests or 'unavailable'}"
+            details[description] = None
+        lines.extend(_line("", detail) for detail in details)
     else:
         lines.append(_line("extraction", "not recorded (no evidence is linked to this claim)"))
 

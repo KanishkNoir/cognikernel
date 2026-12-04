@@ -12,9 +12,7 @@ downstream pipeline (delta-slice, dedup, classify, merge) is unchanged.
 """
 from __future__ import annotations
 
-import json
-
-from cognikernel.extraction.jsonl_converter import turns_to_transcript
+from cognikernel.extraction.jsonl_converter import iter_jsonl_objects, turns_to_transcript
 
 # Injected machine context that arrives under the *user* role but is not user
 # prose (Codex prepends these every session). Matched against the stripped head of
@@ -40,15 +38,7 @@ def codex_rollout_to_turns(jsonl_text: str) -> list[tuple[str, str]]:
     taken from its record rather than from the text."""
     turns: list[tuple[str, str]] = []
 
-    for raw_line in jsonl_text.splitlines():
-        raw_line = raw_line.strip()
-        if not raw_line:
-            continue
-        try:
-            obj = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-
+    for obj in iter_jsonl_objects(jsonl_text.splitlines()):
         if obj.get("type") != "response_item":
             continue
         payload = obj.get("payload")

@@ -40,26 +40,25 @@ def load_projection(conn: sqlite3.Connection, project_id: str) -> Projection | N
 
 
 def needs_rebuild(conn: sqlite3.Connection, project_id: str) -> bool:
-    """Return True if new events exist past the projection's high-water mark."""
-    row = conn.execute(
-        "SELECT event_id_high_water FROM state_projections WHERE project_id = ?",
+    """Return True when the project has no valid saved projection."""
+    return _fresh_projection_row(conn, project_id) is None
+
+
+def _fresh_projection_row(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT p.* FROM state_projections p
+        WHERE p.project_id = ? AND p.event_id_high_water = (
+            SELECT COALESCE(MAX(id), 0) FROM events WHERE project_id = p.project_id
+        )
+        """,
         (project_id,),
     ).fetchone()
-    if row is None:
-        return True  # no projection exists yet
-
-    high_water = row["event_id_high_water"]
-    max_event = conn.execute(
-        "SELECT MAX(id) FROM events WHERE project_id = ?",
-        (project_id,),
-    ).fetchone()[0] or 0
-
-    return max_event > high_water
 
 
 # ── writes ───────────────────────────────────────────────────────────────────
 
-def save_projection(conn: sqlite3.Connection, projection: Projection) -> None:
+def save_projection(conn: sqlite3.Connection, projection: Projection, *, commit: bool = True) -> None:
     conn.execute(
         """
         INSERT INTO state_projections
@@ -89,14 +88,14 @@ def save_projection(conn: sqlite3.Connection, projection: Projection) -> None:
             projection.summary,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def invalidate_projection(conn: sqlite3.Connection, project_id: str) -> None:
     """Force a full rebuild on the next load by resetting the high-water mark.
 
-    -1 is the same sentinel merge._invalidate_projection_inner uses; unlike 0 it
-    also forces a rebuild for a store whose events were all deleted (max id 0).
+    The sentinel also forces a rebuild when the event table is empty.
     """
     conn.execute(
         "UPDATE state_projections SET event_id_high_water = -1 WHERE project_id = ?",
@@ -110,16 +109,23 @@ def rebuild_projection(conn: sqlite3.Connection, project_id: str) -> Projection:
     from cognikernel.extraction.decision_key import backfill_keys
     from cognikernel.storage.events import get_events_for_projection
 
-    # J2: pre-016 rows get their decision_key lazily here (idempotent — ''
-    # marks "derived, none found", so a project is scanned at most once).
-    try:
-        backfill_keys(conn, project_id)
-    except Exception:
-        pass  # keys are an enhancement; never block a rebuild on them
-
-    events = get_events_for_projection(conn, project_id, after_id=0)
-    projection = build_projection(conn, project_id, events)
-    save_projection(conn, projection)
+    with conn:
+        # Keep the inputs, watermark, and saved view in the same transaction.
+        # A concurrent writer commits after this save and invalidates it.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            backfill_keys(conn, project_id, commit=False)
+        except Exception:
+            if not conn.in_transaction:
+                raise
+        high_water = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM events WHERE project_id = ?", (project_id,),
+        ).fetchone()[0]
+        events = get_events_for_projection(conn, project_id, after_id=0)
+        projection = build_projection(conn, project_id, events)
+        projection.event_id_high_water = high_water
+        save_projection(conn, projection, commit=False)
     return projection
 
 
@@ -238,11 +244,10 @@ def build_projection(
 
 def load_or_rebuild(conn: sqlite3.Connection, project_id: str) -> Projection:
     """Return the current projection, rebuilding from events if stale or missing."""
-    if needs_rebuild(conn, project_id):
+    row = _fresh_projection_row(conn, project_id)
+    if row is None:
         return rebuild_projection(conn, project_id)
-    proj = load_projection(conn, project_id)
-    assert proj is not None
-    return proj
+    return _row_to_projection(row)
 
 
 def projection_to_events(proj: Projection):

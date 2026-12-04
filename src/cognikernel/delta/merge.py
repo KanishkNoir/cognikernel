@@ -1,19 +1,17 @@
 """Delta merge orchestrator — the session-end bookkeeping step.
 
-Six idempotent operations in one transaction:
+Merge operations in one transaction:
   1. Hash-based deduplication (insert-or-update)
   2. Constraint supersession (overlap detection → mark superseded_by)
   3. Component dependency cascade (blocked/abandoned → needs_review)
   4. Weight decay (0.92× for non-current-session events)
   5. Archive (events below 0.05 threshold, excluding protected types)
-  6. Projection invalidation (force lazy rebuild on next read)
 
-The whole merge runs inside a single `with conn:` transaction block.
-Python's sqlite3 context manager issues BEGIN on entry and COMMIT on success
-(ROLLBACK on exception), giving us atomicity without manual BEGIN/COMMIT calls.
+Event writes invalidate cached projections through storage triggers.
 
-Internal helpers (_insert_or_update, _apply_decay_inner) do NOT call
-conn.commit() — they are designed to run inside the wrapping transaction.
+The merge holds a SQLite write transaction through receipt insertion and
+all merge effects. The connection context commits on success or rolls
+back on exception.
 """
 from __future__ import annotations
 
@@ -21,21 +19,20 @@ import json
 import logging
 import sqlite3
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from cognikernel.delta.cascade import cascade_component_status
-from cognikernel.delta.decay import (
-    ARCHIVE_THRESHOLD,
-    DECAY_FACTOR,
-    _META_KEY_PREFIX,
-    _PROTECTED_FROM_ARCHIVE,
-)
+from cognikernel.delta.decay import apply_decay_pass
+from cognikernel.delta.merge_diagnostics import MergeTiming
 from cognikernel.delta.supersede import (
     apply_supersession,
     find_superseded,
-    jaccard_similarity,
+    prepare_cross_encoder_batch,
+    supports_cross_encoder,
     supersedes,
 )
+from cognikernel.embedding.input import embedding_input
 from cognikernel.quality.gate import admit, apply_verdict
 from cognikernel.storage.events import (
     MAX_EVENT_WEIGHT,
@@ -46,6 +43,11 @@ from cognikernel.storage.events import (
 from cognikernel.storage.quality_telemetry import record_verdict
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy import ndarray
+
+    from cognikernel.delta.supersede import CrossEncoderBatch
     from cognikernel.storage.events import Event
 
 _log = logging.getLogger("cognikernel.delta")
@@ -62,16 +64,6 @@ _DEDUP_PRIORITY: dict[str, int] = {
     "CONSTRAINT_HARD": 2,
     "APPROACH_ABANDONED": 3,               # lowest
 }
-
-# R3 — echo fold. A NEAR-IDENTICAL same-type restatement (a recitation of an existing
-# fact, common in recall-heavy sessions) is folded into its canonical: bump
-# mention_count instead of minting a near-dup OR — worse — letting the newer recitation
-# supersede the original. Threshold is deliberately HIGH (well above supersession's 0.6)
-# so genuine refinements (e.g. "120 lines" -> "300 lines", Jaccard ~0.6) are NOT folded;
-# only verbatim-ish echoes. Lossless: raw_evidence retains the echo and its provenance is
-# linked to the canonical, exactly like exact-hash dedup.
-_ECHO_JACCARD: float = 0.85
-
 
 def merge_event(conn: sqlite3.Connection, event: Event) -> tuple[str, int]:
     """Insert an event or increment its mention_count on hash collision.
@@ -91,13 +83,20 @@ def execute_merge(
     embed_events: bool = False,
     use_cross_encoder: bool = False,
     ground=None,
+    *,
+    evidence_id: int | None = None,
+    evidence_policy: dict | None = None,
+    diagnostics_dir: Path | None = None,
 ) -> dict:
-    """Run the full six-step merge inside a single transaction.
+    """Run a merge inside a single transaction.
 
     Returns a stats dict:
     {inserted, updated, superseded, cascaded, archived, rejected}.
     On failure, the transaction is rolled back and the error written to the
     dead-letter queue (extraction_failures).
+
+    Pass the capture's evidence ID to record an empty merge as processed.
+    For existing callers, a nonempty batch can supply the ID on its first event.
 
     This is the quality gate's admission point. Every production caller —
     session_end, process_jobs, rebuild_from_raw — funnels through here, so it
@@ -108,49 +107,73 @@ def execute_merge(
     authority, and provenance gates are the baseline regardless of embeddings —
     a lower-trust, newer, or same-transcript event never supersedes. The
     `embed_events` flag (config.embedding_enabled) only toggles the *semantic*
-    candidate axis on top of that gated lexical floor: when True, each event also
-    gets a local embedding stored and cosine retrieval contributes extra
-    candidates; when False, no embedding model is touched and matching is
-    gated-lexical only.
+    candidate axis on top of that gated lexical floor. The merge stores
+    embeddings for retrieval whenever the model is available.
     """
-    if not candidates:
-        return {"inserted": 0, "updated": 0, "superseded": 0, "cascaded": 0,
-                "archived": 0, "rejected": 0}
-
-    project_id = candidates[0].project_id
     stats = {"inserted": 0, "updated": 0, "superseded": 0, "cascaded": 0,
              "archived": 0, "rejected": 0}
-
-    # Idempotency guard (audit P1). A worker can be killed AFTER this merge
-    # commits but BEFORE
-    # the ingest cursor advances; the job is then recovered and the SAME evidence
-    # slice is replayed. _insert_or_update is hash-idempotent, but the echo
-    # mention_count bump and the ×0.92 decay tick are NOT — a replay double-applies
-    # both. event_provenance rows for this evidence are written inside this very
-    # transaction (link_event_provenance in _insert_or_update / _bump_event), so
-    # their presence is a durable "already merged" marker with no crash window:
-    # provenance exists iff the full merge committed. Skip the replay; the caller
-    # still advances the cursor and completes the job.
-    evidence_id = candidates[0].evidence_id
-    if evidence_id is not None and _evidence_already_merged(conn, evidence_id):
-        _log.info(
-            "merge.skip_replayed_evidence",
-            extra={"session_id": session_id, "evidence_id": evidence_id},
-        )
+    project_id = candidates[0].project_id if candidates else None
+    if evidence_id is None and candidates:
+        evidence_id = candidates[0].evidence_id
+    if not candidates and evidence_id is None:
         return stats
 
+    merge_policy = None
+    extractor_version = "cognikernel.v2"
+    if evidence_id is not None and evidence_policy is not None:
+        merge_policy = {
+            "semantic_requested": embed_events,
+            "semantic_used": False,
+            "cross_encoder": {
+                "requested": use_cross_encoder,
+                "scored_pairs": 0,
+                "unscored_pairs": 0,
+            },
+        }
+        extractor_version = evidence_policy["extractor"]["effective_mode"]
+
+    timing = MergeTiming() if diagnostics_dir is not None else None
+    record_reused_pairs = timing.add_reused_pairs if timing is not None else None
+    outcome = "failed"
+    ended_ns = None
     try:
+        prepared_embeddings, prepared_batches = _prepare_merge(
+            conn, candidates, ground, evidence_id, use_cross_encoder,
+        )
+        if timing is not None:
+            timing.prepared_pairs = sum(batch.prepared_pair_count() for batch in prepared_batches.values())
         with conn:
-            for event in candidates:
+            if not conn.in_transaction:
+                if timing is not None:
+                    timing.acquire_started_ns = time.perf_counter_ns()
+                conn.execute("BEGIN IMMEDIATE")
+                if timing is not None:
+                    timing.acquired_ns = time.perf_counter_ns()
+            if evidence_id is not None:
+                # The unique insert arbitrates concurrent retries before either
+                # can apply effects. The receipt becomes visible at commit.
+                receipt = conn.execute(
+                    "INSERT INTO evidence_merge_receipts (evidence_id) VALUES (?) "
+                    "ON CONFLICT (evidence_id) DO NOTHING",
+                    (evidence_id,),
+                )
+                if receipt.rowcount == 0:
+                    outcome = "replayed"
+                    _log.info(
+                        "merge.skip_replayed_evidence",
+                        extra={"session_id": session_id, "evidence_id": evidence_id},
+                    )
+                    return stats
+            for index, event in enumerate(candidates):
                 # Quality gate — the real admission choke point. This loop is
                 # what session_end, process_jobs and rebuild_from_raw all reach;
                 # persist_events has no production callers. Runs before decision
-                # keying and echo folding so a rejected event costs nothing and
-                # a downgraded one is stored already demoted.
+                # keying and echo folding so rejected events skip storage and
+                # downgraded events are stored already demoted.
                 verdict = admit(event, ground)
                 if verdict.rule_id:
                     record_verdict(
-                        conn, event.project_id, event.session_id, verdict.rule_id
+                        conn, event.project_id, event.session_id, verdict.rule_id, commit=False
                     )
                 if verdict.action == "reject":
                     _log.debug(
@@ -166,16 +189,15 @@ def execute_merge(
                 if event.decision_key is None:
                     from cognikernel.utils.decision_key import derive_decision_key
                     event.decision_key = derive_decision_key(event.payload, event.event_type)
-                # R3: fold a near-identical restatement (echo) into its canonical
-                # BEFORE supersession can fire — bump mention_count, never mint a
-                # near-dup or let a recitation supersede the original. Lossless.
+                # Fold matching descriptions with different hashes. A change in
+                # wording must reach the normal supersession policy.
                 echo_id = _find_echo(conn, event)
                 if echo_id is not None:
-                    _bump_event(conn, echo_id, event)
+                    _bump_event(conn, echo_id, event, extractor_version=extractor_version)
                     event.id = echo_id
                     stats["updated"] += 1
                     continue
-                outcome, row_id = _insert_or_update(conn, event)
+                outcome, row_id = _insert_or_update(conn, event, extractor_version=extractor_version)
                 stats[outcome] += 1
                 event.id = row_id  # needed by cascade_component_status
 
@@ -184,7 +206,7 @@ def execute_merge(
                 # regardless of whether semantic *supersession* is enabled.
                 # The precision failure was about auto-supersession, not retrieval.
                 # _store_event_embedding is best-effort and never breaks the merge.
-                _store_event_embedding(conn, row_id, event)
+                embedding = _store_event_embedding(conn, row_id, event, prepared_embeddings)
                 # Gated supersession is the baseline (temporal + authority +
                 # provenance). `embed_events` (config.embedding_enabled) still
                 # controls whether the semantic axis fires for auto-supersession.
@@ -195,8 +217,13 @@ def execute_merge(
                 # that ACTUALLY matched it, not one label for a mixed batch.
                 sup = find_superseded(
                     conn, event, use_embeddings=embed_events,
-                    use_cross_encoder=use_cross_encoder, with_reasons=True,
+                    use_cross_encoder=use_cross_encoder, with_reasons=True, policy=merge_policy,
+                    query_embedding=embedding,
+                    prepared_batch=prepared_batches.pop(index, None),
+                    record_reused_pairs=record_reused_pairs,
                 )
+                if not conn.in_transaction:
+                    raise sqlite3.OperationalError("merge transaction ended during supersession")
                 by_reason: dict[str, list[int]] = {}
                 for sup_id, sup_reason in sup:
                     by_reason.setdefault(sup_reason, []).append(sup_id)
@@ -209,65 +236,140 @@ def execute_merge(
                 if event.event_type == "COMPONENT_STATUS":
                     stats["cascaded"] += cascade_component_status(conn, event)
 
-            stats["archived"] += _apply_decay_inner(conn, project_id, session_id)
-            _invalidate_projection_inner(conn, project_id)
+            if candidates:
+                stats["archived"] += apply_decay_pass(conn, project_id, session_id)
+            if merge_policy is not None:
+                conn.execute(
+                    "UPDATE evidence_merge_receipts SET policy=? WHERE evidence_id=?",
+                    (json.dumps({**evidence_policy, "merge": merge_policy}, sort_keys=True, allow_nan=False),
+                     evidence_id),
+                )
+        outcome = "committed"
 
     except Exception as exc:
+        if timing is not None:
+            ended_ns = time.perf_counter_ns()
         _log.error(
             "merge.transaction_failed",
             extra={"session_id": session_id, "error": str(exc)},
         )
-        try:
-            insert_extraction_failure(
-                conn,
-                project_id=project_id,
-                session_id=session_id,
-                stage="delta.merge",
-                error_message=str(exc),
-                raw_input_path="",
-            )
-        except Exception:
-            pass
+        if project_id is not None:
+            try:
+                insert_extraction_failure(
+                    conn,
+                    project_id=project_id,
+                    session_id=session_id,
+                    stage="delta.merge",
+                    error_message=str(exc),
+                    raw_input_path="",
+                )
+            except Exception:
+                pass
         raise
+    finally:
+        if timing is not None and diagnostics_dir is not None:
+            timing.append(diagnostics_dir, ended_ns if ended_ns is not None else time.perf_counter_ns(), outcome)
 
     _log.info("merge.complete", extra={"session_id": session_id, **stats})
     return stats
 
 
+def _prepare_merge(
+    conn: sqlite3.Connection, candidates: list[Event], ground,
+    evidence_id: int | None, use_cross_encoder: bool,
+) -> tuple[dict[str, ndarray], dict[int, CrossEncoderBatch]]:
+    if not candidates or conn.in_transaction:
+        return {}, {}
+    try:
+        if evidence_id is not None and conn.execute(
+            "SELECT 1 FROM evidence_merge_receipts WHERE evidence_id = ?", (evidence_id,),
+        ).fetchone():
+            return {}, {}
+        embeddings = _prepare_merge_embeddings(conn, candidates, ground)
+    except Exception as exc:
+        _log.warning("merge.embedding_preparation_failed", extra={"error_type": type(exc).__name__})
+        return {}, {}
+    batches: dict[int, CrossEncoderBatch] = {}
+    if use_cross_encoder:
+        # Preserve the cold path's single advisory query while embeddings load.
+        prospective = candidates if embeddings else candidates[:1]
+        for index, event in enumerate(prospective):
+            batch = _prepare_cross_encoder(conn, event, ground, embeddings)
+            if batch is not None:
+                batches[index] = batch
+    return embeddings, batches
+
+
+def _prepare_merge_embeddings(
+    conn: sqlite3.Connection, candidates: list[Event], ground,
+) -> dict[str, ndarray]:
+    from cognikernel.embedding.model import embed_text, is_ready
+
+    # Leave cold startup and retries to the existing on-demand path.
+    if not is_ready():
+        return {}
+    embeddings: dict[str, ndarray] = {}
+    for event in candidates:
+        if admit(event, ground).action == "reject" or _find_echo(conn, event) is not None:
+            continue
+        text = embedding_input(event.payload, event.event_type)
+        if text and text not in embeddings:
+            vector = embed_text(text)
+            if vector is not None:
+                embeddings[text] = vector
+    return embeddings
+
+
+def _prepare_cross_encoder(
+    conn: sqlite3.Connection, event: Event, ground, embeddings: dict[str, ndarray],
+) -> CrossEncoderBatch | None:
+    # Later candidates see writes from earlier candidates in the same merge.
+    # Treat this read as advisory. The writer claims the receipt, admits the
+    # event, checks for echoes and rebuilds the shortlist before reusing scores.
+    try:
+        if not supports_cross_encoder(event):
+            return None
+        verdict = admit(event, ground)
+        if verdict.action == "reject" or _find_echo(conn, event) is not None:
+            return None
+        if verdict.action == "downgrade":
+            event = apply_verdict(replace(event, payload=event.payload.copy()), verdict)
+        embedding = embeddings.get(embedding_input(event.payload, event.event_type)) if embeddings else None
+        return prepare_cross_encoder_batch(conn, event, query_embedding=embedding)
+    except Exception as exc:
+        _log.warning("merge.cross_encoder_preparation_failed", extra={"error_type": type(exc).__name__})
+        return None
+
+
 # ── transaction-internal helpers (no conn.commit()) ───────────────────────────
 
-def _evidence_already_merged(conn: sqlite3.Connection, evidence_id: int) -> bool:
-    """True if a prior merge of this raw evidence already committed (audit P1).
-
-    event_provenance links every minted/bumped event to its raw evidence inside
-    the merge transaction, so a row here is a durable, crash-safe witness that the
-    merge ran to completion. Indexed by raw_evidence_id — a single sub-ms lookup.
-    """
-    row = conn.execute(
-        "SELECT 1 FROM event_provenance WHERE raw_evidence_id = ? LIMIT 1",
-        (evidence_id,),
-    ).fetchone()
-    return row is not None
-
-
-def _store_event_embedding(conn: sqlite3.Connection, event_id: int, event: Event) -> None:
-    """Compute + store the event's embedding from its composed input (E1).
-    Best-effort, no-op if the model is unavailable (degrades to lexical)."""
+def _store_event_embedding(
+    conn: sqlite3.Connection, event_id: int, event: Event, prepared: dict[str, ndarray],
+) -> ndarray | None:
+    """Store a vector for the exact admitted input and reuse it in supersession."""
+    vec = None
     try:
-        from cognikernel.embedding.input import embedding_input
         from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION, embed_text
         from cognikernel.embedding.store import upsert_embedding
 
-        vec = embed_text(embedding_input(event.payload, event.event_type))
+        text = embedding_input(event.payload, event.event_type)
+        vec = prepared.get(text)
+        if vec is None:
+            vec = embed_text(text)
         if vec is not None:
             upsert_embedding(conn, event_id, vec, EMBEDDING_MODEL_VERSION)
-    except Exception as exc:  # never let embedding failures break the merge
+    except Exception as exc:
+        if not conn.in_transaction:
+            raise
         _log.warning("merge.embedding_failed", extra={"event_id": event_id, "error": str(exc)})
+    return vec
 
 
 def _insert_or_update(
     conn: sqlite3.Connection,
     event: Event,
+    *,
+    extractor_version: str = "cognikernel.v2",
 ) -> tuple[str, int]:
     """INSERT or UPDATE without committing — for use inside execute_merge."""
     try:
@@ -295,6 +397,8 @@ def _insert_or_update(
         )
         row_id = cursor.lastrowid  # type: ignore[assignment]
     except sqlite3.IntegrityError:
+        if not conn.in_transaction:
+            raise
         row = conn.execute(
             "SELECT id, session_id FROM events WHERE project_id = ? AND content_hash = ?",
             (event.project_id, event.content_hash),
@@ -340,19 +444,19 @@ def _insert_or_update(
             conn,
             event_id=row_id,
             evidence_id=event.evidence_id,
-            extractor_version="cognikernel.v2",
+            extractor_version=extractor_version,
         )
     return outcome, row_id
 
 
 def _find_echo(conn: sqlite3.Connection, event: Event) -> int | None:
-    """Return the id of a near-identical active same-type event (a restatement), else None.
+    """Find an active same-type restatement with a different content hash.
 
-    Only very-high lexical overlap (>= _ECHO_JACCARD) qualifies, so refinements and
-    distinct facts are never folded. Exact-hash dups are excluded here (handled by
-    _insert_or_update's UNIQUE-constraint path)."""
-    new_desc = event.payload.get("description", "")
-    if not new_desc.strip():
+    Ignore spacing while preserving word order, negation, values and punctuation.
+    Token-set overlap can be perfect for a decision and its reversal.
+    """
+    words = event.payload.get("description", "").split()
+    if not words:
         return None
     rows = conn.execute(
         """
@@ -362,24 +466,25 @@ def _find_echo(conn: sqlite3.Connection, event: Event) -> int | None:
           AND archived      = 0
           AND superseded_by IS NULL
           AND content_hash != ?
+        ORDER BY id DESC
         """,
         (event.project_id, event.event_type, event.content_hash),
     ).fetchall()
-    best_id, best_j = None, _ECHO_JACCARD
     for row in rows:
-        cand = json.loads(row["payload"]).get("description", "")
-        j = jaccard_similarity(new_desc, cand)
-        if j >= best_j:
-            best_j, best_id = j, row["id"]
-    return best_id
+        description = json.loads(row["payload"]).get("description", "")
+        if description.split() == words:
+            return row["id"]
+    return None
 
 
-def _bump_event(conn: sqlite3.Connection, event_id: int, event: Event) -> None:
+def _bump_event(
+    conn: sqlite3.Connection, event_id: int, event: Event, *, extractor_version: str = "cognikernel.v2",
+) -> None:
     """Fold an echo into its canonical: bump mention_count + weight, link provenance.
 
     Mirrors the exact-hash dedup path in _insert_or_update — the recitation strengthens
     the canonical instead of creating a near-duplicate row. F9: the bump credits
-    cross-session echoes only; an in-session near-duplicate under delta ingest is
+    cross-session echoes only; an in-session repeat under delta ingest is
     overwhelmingly the overlap window re-extracting boundary lines."""
     row = conn.execute("SELECT session_id FROM events WHERE id = ?", (event_id,)).fetchone()
     cross_session = row is not None and row["session_id"] != event.session_id
@@ -406,53 +511,8 @@ def _bump_event(conn: sqlite3.Connection, event_id: int, event: Event) -> None:
             conn,
             event_id=event_id,
             evidence_id=event.evidence_id,
-            extractor_version="cognikernel.v2",
+            extractor_version=extractor_version,
         )
-
-
-def _apply_decay_inner(
-    conn: sqlite3.Connection,
-    project_id: str,
-    current_session_id: str,
-) -> int:
-    """Decay and archive without committing — for use inside execute_merge."""
-    meta_key = f"{_META_KEY_PREFIX}{project_id}"
-    last_row = conn.execute(
-        "SELECT value FROM meta WHERE key = ?", (meta_key,)
-    ).fetchone()
-    if last_row and last_row["value"] == current_session_id:
-        return 0
-
-    conn.execute(
-        """
-        UPDATE events
-        SET weight = MAX(0.0, weight * ?)
-        WHERE project_id = ?
-          AND session_id != ?
-          AND archived   = 0
-        """,
-        (DECAY_FACTOR, project_id, current_session_id),
-    )
-
-    protected_placeholders = ",".join("?" * len(_PROTECTED_FROM_ARCHIVE))
-    result = conn.execute(
-        f"""
-        UPDATE events
-        SET archived = 1
-        WHERE project_id = ?
-          AND archived   = 0
-          AND weight     < ?
-          AND event_type NOT IN ({protected_placeholders})
-        """,
-        (project_id, ARCHIVE_THRESHOLD, *_PROTECTED_FROM_ARCHIVE),
-    )
-    archived_count = result.rowcount
-
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-        (meta_key, current_session_id),
-    )
-    return archived_count
 
 
 def _cross_type_dedup(
@@ -464,14 +524,14 @@ def _cross_type_dedup(
 
     When the same concept is captured under e.g. both CONSTRAINT_HARD and
     APPROACH_ABANDONED_DO_NOT_RETRY, keep only the highest-priority type.
-    Returns the count of events superseded.
+    Returns the number of distinct rows superseded, including an incoming loser.
     """
     if event.event_type not in _DEDUP_GROUP:
         return 0
 
     new_priority = _DEDUP_PRIORITY[event.event_type]
     new_desc = event.payload.get("description", "")
-    superseded = 0
+    superseded: set[int] = set()
 
     peer_types = [t for t in _DEDUP_GROUP if t != event.event_type]
     placeholders = ",".join("?" * len(peer_types))
@@ -496,17 +556,10 @@ def _cross_type_dedup(
         if new_priority < peer_priority:
             # New event wins — supersede the peer
             if set_superseded_by(conn, row["id"], new_event_id, reason="cross_type_priority"):
-                superseded += 1
+                superseded.add(row["id"])
         else:
             # Peer wins — mark new event as superseded by peer
-            set_superseded_by(conn, new_event_id, row["id"], reason="cross_type_priority")
+            if set_superseded_by(conn, new_event_id, row["id"], reason="cross_type_priority"):
+                superseded.add(new_event_id)
 
-    return superseded
-
-
-def _invalidate_projection_inner(conn: sqlite3.Connection, project_id: str) -> None:
-    """Set high_water to -1 (sentinel) to force full projection rebuild."""
-    conn.execute(
-        "UPDATE state_projections SET event_id_high_water = -1 WHERE project_id = ?",
-        (project_id,),
-    )
+    return len(superseded)

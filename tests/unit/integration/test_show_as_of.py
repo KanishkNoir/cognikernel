@@ -11,6 +11,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,6 +111,57 @@ def _show(proj: Path, as_of: str | None, *, as_json: bool = False) -> None:
 
 
 class TestShowAsOf:
+    def test_worker_archival_has_a_recorded_end_time(self, project, monkeypatch, capsys) -> None:
+        from cognikernel.integration.session import process_jobs, session_capture
+
+        proj, _ = project
+        config = Config.load(project_path=proj)
+        pid = hash_project_path(proj)
+        db = get_db_path(config, pid)
+        with get_connection(db) as conn:
+            stale = insert_event(conn, Event(
+                pid, "s1", "DECISION", {"description": "Use paper invoices for billing"},
+                "stale", weight=0.052, created_at=T1,
+            ))
+            protected = insert_event(conn, Event(
+                pid, "s1", "CONSTRAINT_HARD", {"description": "Back up financial records"},
+                "protected", weight=0.052, created_at=T1,
+            ))
+            legacy = insert_event(conn, Event(
+                pid, "s1", "DECISION", {"description": "File expense reports on paper"},
+                "legacy-archive", created_at=T1,
+            ))
+            conn.execute("UPDATE events SET archived=1 WHERE id=?", (legacy,))
+            conn.commit()
+
+        monkeypatch.setattr("cognikernel.delta.decay.time", SimpleNamespace(time=lambda: T3 / 1000))
+        raw = json.dumps({"type": "user", "message": {
+            "content": "We decided to use Redis for the recommendation cache."
+        }}) + "\n"
+        session_capture(proj, "worker", raw, config=config)
+        result = process_jobs(proj, config=config)
+        assert result["processed"] == 1
+        assert result["failed"] == 0
+
+        with get_connection(db) as conn:
+            states = {
+                row["id"]: (row["archived"], row["archived_at"])
+                for row in conn.execute("SELECT id, archived, archived_at FROM events")
+            }
+        assert states[stale] == (1, T3)
+        assert states[protected] == (0, None)
+        assert states[legacy] == (1, None)
+
+        _show(proj, "2026-09-08", as_json=True)
+        before = json.loads(capsys.readouterr().out)
+        _show(proj, "2026-09-09 10:00", as_json=True)
+        after = json.loads(capsys.readouterr().out)
+        assert stale in {claim["id"] for claim in before["decisions"]}
+        assert stale not in {claim["id"] for claim in after["decisions"]}
+        assert stale not in {claim["id"] for claim in after["unknown"]}
+        assert legacy in {claim["id"] for claim in after["unknown"]}
+        assert after["counts"]["ended"] == before["counts"]["ended"] + 1
+
     def test_lists_what_was_live_then_and_nothing_created_later(self, project, capsys) -> None:
         proj, ids = project
 
