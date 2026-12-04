@@ -20,11 +20,6 @@
 
 </div>
 
-> [!NOTE]
-> **Updates are paused.** CogniKernel updates are halted until further notice.
-> **[v0.1.3](https://pypi.org/project/cognikernel/0.1.3/)** is the current
-> version and will stay current until work resumes.
-
 **Your AI coding agent has amnesia by design.** Every session starts from zero —
 it re-reads the same files, re-derives the same architecture, and re-asks
 questions you already answered last week. CogniKernel gives the *project* a
@@ -86,34 +81,18 @@ recommended: without it, extraction falls back to a weaker lexical path, and
 
 ---
 
-## What's new in 0.1.3
+## What's new in 0.2.0
 
-- **Fresh installs get the memory tools again.** 0.1.2 accepted `mcp` 2.x, which
-  removed a module the MCP server needs, so `recall`, `find_related`, `skeleton`
-  and `get_session_state` could be missing. 0.1.3 requires `mcp<2`. On 0.1.2, run
-  `pip install "mcp<2"`.
-- **The right open work item.** The block's "Working on" line is no longer taken
-  over by Claude's step narration, an ordinary instruction, or a sentence that only
-  points at a work item, and it keeps its place when decisions pile up. A work item
-  carried over from an earlier session says which one: `(S1 · 09-12)`.
-- **Less of Claude's own chatter kept as memory.** Step narration ("Now let's run
-  the full test suite."), answer lines ("Summary: …") and narration about
-  CogniKernel itself now rank below real decisions or are no longer stored.
-- **Memory follows you into subdirectories** of the same git repository instead of
-  starting a second, empty store.
-- **Ask memory why:**
-  - `cognikernel why`: where a claim came from, why it ranks where it does, and
-    what it replaced
-  - `cognikernel show --as-of`: what memory believed at a past date or commit
-  - `cognikernel explain-recall`: why recall found what it did
-- **Cheaper by default:** new projects start with the advisory read gate. Under
-  the old strict default, 89% of refused first reads were retried at once.
-  Existing projects keep their setting.
-- **Corrected numbers:** `cognikernel telemetry` and the published benchmark
-  counted token usage once per transcript line instead of once per response, so
-  the figures `doctor` showed were inflated too.
+- Claude and Codex captures keep their evidence links across retries. A worker
+  can resume captured work after an interruption without applying the same merge
+  or decay twice.
+- CogniKernel handles reversed decisions separately from repeated ones. `why`
+  can show the extraction and supersession policy recorded for a claim.
+- Recall and inspection commands open initialized stores read-only. Windows and
+  Ubuntu CI exercise clean installs, cross-harness recovery, and recall.
 
-Details: [`CHANGELOG.md`](CHANGELOG.md) · [release notes](docs/release-notes-0.1.3.md).
+Before upgrading a shared store, stop older writers and back it up. See the
+[upgrade and rollback steps](CHANGELOG.md#schema-27-upgrade-and-rollback).
 
 ---
 
@@ -495,8 +474,6 @@ tests/
 
 ## Status
 
-Version **0.1.3**. Schema **v22** (adds per-response telemetry and round-trip
-counts, on top of the supersession/archival timestamps and commit anchor that
-`show --as-of` and `why` read). Architecture contracts: 4 kept / 0 broken. CI
-gate: lint + full suite on Ubuntu (3.11/3.12) and Windows. See
-`CONTRIBUTING.md` for the Definition of Done that gates every change.
+Version **0.2.0** uses schema **v27**. CI runs the full suite on Ubuntu with
+Python 3.11 and 3.12 and on Windows with Python 3.12. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the release and development checks.

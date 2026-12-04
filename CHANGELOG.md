@@ -9,12 +9,28 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0]
+
+### Schema 27 upgrade and rollback
+
+1. Stop Claude and Codex capture and any other CogniKernel writers for the
+   affected stores. Create a standalone backup of each project database with
+   SQLite's backup API or the SQLite CLI's `.backup` command. Verify the backup
+   with `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+2. Upgrade the store, then verify that queued jobs complete and that recall
+   returns expected claims.
+3. To roll back, stop writers again and keep the upgraded store. Restore the
+   backup into a separate data directory under `projects/` with its original
+   database filename. Check that the effective project configuration points
+   the previous runtime at that directory before resuming capture. The backup
+   contains work through the backup point. Preserve the original transcripts
+   for any later captures that need replay.
+
 ### Fixed
 
 - Identical transcript chunks now keep their own evidence IDs when they belong
   to different sessions, sources, or predecessor records. Schema 23 preserves
-  existing IDs and links as recorded. Stop older CogniKernel processes before
-  upgrading a shared store, and keep a pre-upgrade backup for rollback.
+  existing IDs and links as recorded.
 - `cognikernel reset` now clears the project's search index, render ledger,
   write cache, and quality counters along with its stored claims and evidence.
 - Reworded decisions go through supersession checks before they can replace an
