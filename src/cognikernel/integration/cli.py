@@ -8,6 +8,12 @@ import sys
 from pathlib import Path
 
 from cognikernel.config import Config
+from cognikernel.utils.model_artifacts import (
+    HEADS_RELEASE_ASSETS as _HEADS_RELEASE_ASSETS,
+    HEADS_RELEASE_URL as _HEADS_RELEASE_URL,
+    describe_model_fingerprints,
+    model_fingerprints,
+)
 
 # `cognikernel.integration.session` (and its extraction / symbol / tree-sitter stack)
 # is imported lazily inside the handlers that need it, NOT at module top — so the
@@ -172,7 +178,7 @@ def main() -> None:
     )
 
     # ── reset ─────────────────────────────────────────────────────────────────
-    p_reset = sub.add_parser("reset", help="Delete all events for a project")
+    p_reset = sub.add_parser("reset", help="Clear the stored memory and session data for a project")
     p_reset.add_argument("project_path", help="Path to the project root")
     p_reset.add_argument(
         "--yes",
@@ -223,7 +229,7 @@ def main() -> None:
         "--from-raw",
         action="store_true",
         required=True,
-        help="Replay all raw_evidence to regenerate events and projections",
+        help="Regenerate events and projections from captured transcripts",
     )
     p_rebuild.add_argument(
         "--sidecar",
@@ -239,7 +245,7 @@ def main() -> None:
         type=int,
         default=0,
         metavar="EVIDENCE_ID",
-        help="Only replay evidence rows with id > EVIDENCE_ID (default: 0 = all)",
+        help="Replay captures with id > EVIDENCE_ID and copy their dependencies (default: all)",
     )
     p_rebuild.add_argument(
         "--dry-run",
@@ -351,6 +357,16 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    from cognikernel.storage.migrations import NewerSchemaError
+
+    try:
+        _dispatch(args)
+    except NewerSchemaError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _dispatch(args: argparse.Namespace) -> None:
     if args.command == "init":
         _cmd_init(args)
     elif args.command == "extract":
@@ -541,28 +557,6 @@ def _write_agent_commands(project_path: Path) -> None:
         _write_codex_skill(skills_dir, *spec)
 
 
-# Published encoder artifacts (cognikernel install-heads). Each entry is
-# (release asset name, installed filename, sha256). Bump the tag + hashes
-# together when a new head generation is released.
-_HEADS_RELEASE_URL = "https://github.com/KanishkNoir/cognikernel/releases/download/heads-v1"
-_HEADS_RELEASE_ASSETS: dict[str, list[tuple[str, str, str]]] = {
-    "salience_v2": [
-        ("salience_v2-body.onnx", "body.onnx",
-         "551dff21e4bef79a7cc6f7f196d6f8a836a9752cce49617e20cdced93907f7a8"),
-        ("salience_v2-tokenizer.json", "tokenizer.json",
-         "de2a1b8d1aee816739bc3ca0125a473a080bf05311c640f63bc22099527b1c6b"),
-    ],
-    "supersession_xenc": [
-        ("supersession_xenc-body.onnx", "body.onnx",
-         "0eed82dbda0c3da3fcb64e1c6175602df106a92479ec0e06aef8f79553378ef6"),
-        ("supersession_xenc-tokenizer.json", "tokenizer.json",
-         "851ca67100d372ca3ae031a6abd168f53489eebfd7d89523f35c5c9b4d372c3c"),
-        ("supersession_xenc-threshold.json", "threshold.json",
-         "cc6087b344be54772989e8b6264800f7d2dc09d944080ee74fd5c58f0911dc9d"),
-    ],
-}
-
-
 def _repo_models_dir() -> Path:
     """The repo-checkout models/ dir (the developer path; absent in installs)."""
     return Path(__file__).resolve().parents[3] / "models"
@@ -645,6 +639,8 @@ def _cmd_install_heads(args: argparse.Namespace) -> None:
                 label, dest, _HEADS_RELEASE_ASSETS[dest_name], args.force
             ):
                 installed_any = True
+                digests = model_fingerprints(dest, cross_encoder=dest_name == "supersession_xenc", refresh=True)
+                print(f"  fingerprint [{label}]: {describe_model_fingerprints(dest_name, digests)}")
             continue
         dest.mkdir(parents=True, exist_ok=True)
         # threshold.json (calibration + optional re-validated deployed_min) rides
@@ -662,6 +658,8 @@ def _cmd_install_heads(args: argparse.Namespace) -> None:
                 continue
             shutil.copy2(src / f, target)
             print(f"  installed [{label}]: {target}  ({(src / f).stat().st_size / 1e6:.1f} MB)")
+        digests = model_fingerprints(dest, cross_encoder=dest_name == "supersession_xenc", refresh=True)
+        print(f"  fingerprint [{label}]: {describe_model_fingerprints(dest_name, digests)}")
         installed_any = True
 
     if not installed_any:
@@ -733,6 +731,8 @@ def _merge_codex_config(existing: str, codex_block: str) -> str:
             if stripped.startswith("[") and stripped.endswith("]"):
                 skipping = False
                 kept.append(line)
+            elif not stripped or stripped.startswith("#"):
+                kept.append(line)
             continue
         kept.append(line)
 
@@ -740,39 +740,164 @@ def _merge_codex_config(existing: str, codex_block: str) -> str:
     return (prefix + "\n\n" if prefix else "") + codex_block
 
 
-def _cmd_init(args: argparse.Namespace) -> None:
+_MCP_ARGS = ["-m", "cognikernel", "mcp-serve"]
+
+
+def _read_init_config(path: Path, parse) -> tuple[str, dict]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return "", {}
+    except UnicodeError as exc:
+        raise ValueError(f"{path}: expected UTF-8 text") from exc
+    try:
+        data = parse(text)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a configuration object")
+    return text, data
+
+
+def _write_init_config(path: Path, text: str) -> None:
+    """Replace one configuration file atomically, preserving its existing mode."""
     import shutil
+    import tempfile
+
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp_path = Path(temp.name)
+    try:
+        with temp:
+            temp.write(text.encode("utf-8"))
+        if path.exists():
+            shutil.copymode(path, temp_path)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _managed_mcp_server(server: dict) -> bool:
+    """Identify the stdio command generated by this installer."""
+    import re
+
+    command = server.get("command")
+    if not isinstance(command, str) or server.get("type", "stdio") != "stdio":
+        return False
+    executable = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", executable) is not None and (
+        server.get("args") == _MCP_ARGS
+    )
+
+
+def _prepare_claude_mcp(
+    settings_path: Path, settings: dict, mcp_path: Path, mcp: dict, python_exe: str
+) -> bool:
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict) or any(not isinstance(groups, list) for groups in hooks.values()):
+        raise ValueError(f"{settings_path}: hooks must map events to arrays of hook groups")
+
+    enabled = settings.get("enabledMcpjsonServers", [])
+    disabled = settings.get("disabledMcpjsonServers", [])
+    for key, names in (("enabledMcpjsonServers", enabled), ("disabledMcpjsonServers", disabled)):
+        if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+            raise ValueError(f"{settings_path}: {key} must be an array of server names")
+
+    servers = mcp.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"{mcp_path}: mcpServers must be an object")
+    if "cognikernel" in servers:
+        server = servers["cognikernel"]
+        if not isinstance(server, dict):
+            raise ValueError(f"{mcp_path}: the cognikernel entry must be an object")
+        if not _managed_mcp_server(server) or server.keys() - {"type", "command", "args"}:
+            print(f"Kept the custom cognikernel registration in {mcp_path}.", file=sys.stderr)
+            return False
+    else:
+        server = {}
+
+    updated = {**server, "type": "stdio", "command": python_exe, "args": _MCP_ARGS}
+    servers["cognikernel"] = updated
+    if "cognikernel" in disabled:
+        print(f"Claude's cognikernel server is disabled in {settings_path}.", file=sys.stderr)
+    elif "cognikernel" not in enabled:
+        settings["enabledMcpjsonServers"] = [*enabled, "cognikernel"]
+    return updated != server
+
+
+def _prepare_codex_mcp(path: Path, project: Path, python_exe: str) -> str | None:
+    import tomllib
+
+    existing, config = _read_init_config(path, tomllib.loads)
+    servers = config.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path}: mcp_servers must be a table")
+    previous = servers.get("cognikernel")
+    if previous is not None:
+        if not isinstance(previous, dict):
+            raise ValueError(f"{path}: the cognikernel entry must be a table")
+        env = previous.get("env", {})
+        if (
+            not _managed_mcp_server(previous)
+            or previous.keys() - {"command", "args", "cwd", "env"}
+            or not isinstance(env, dict)
+            or env.keys() - {"COGNIKERNEL_PROJECT_PATH"}
+        ):
+            print(f"Kept the custom cognikernel registration in {path}.", file=sys.stderr)
+            return None
+
+    project_value = json.dumps(str(project), ensure_ascii=False)
+    block = (
+        "[mcp_servers.cognikernel]\n"
+        f"command = {json.dumps(python_exe, ensure_ascii=False)}\n"
+        f"args = {json.dumps(_MCP_ARGS)}\n"
+        f"cwd = {project_value}\n"
+        "[mcp_servers.cognikernel.env]\n"
+        f"COGNIKERNEL_PROJECT_PATH = {project_value}\n"
+    )
+    registration = tomllib.loads(block)["mcp_servers"]["cognikernel"]
+    if previous == registration:
+        return None
+    expected = {**config, "mcp_servers": {**servers, "cognikernel": registration}}
+    merged = _merge_codex_config(existing, block)
+    try:
+        if tomllib.loads(merged) == expected:
+            return merged
+    except tomllib.TOMLDecodeError:
+        pass
+    raise ValueError(
+        f"{path}: could not merge the cognikernel server safely. "
+        "Use separate [mcp_servers.<name>] tables and rerun init."
+    )
+
+
+def _cmd_init(args: argparse.Namespace) -> None:
+    import shlex
 
     from cognikernel.integration.session import init_project
-    project_id = init_project(args.project_path)
-    project_path = Path(args.project_path).resolve()
+    from cognikernel.storage.connection import project_scope_paths
 
-    # Use forward slashes — hooks run through bash on Windows; backslashes break them
-    python_exe = (shutil.which("python") or "python").replace("\\", "/")
+    project_path = Path(project_scope_paths(args.project_path)[0]).resolve()
+    # Use the environment that ran init, including pipx or uv tool environments.
+    python_exe = Path(sys.executable).as_posix()
 
     def _hook_cmd(subcommand: str) -> str:
-        # Path-portable: invoke the installed package (`python -m cognikernel <sub>`)
-        # rather than an absolute script path, so moving the repo or reinstalling
-        # never breaks the registered hooks (CK-6a). Requires `cognikernel` importable.
-        return f"{python_exe} -m cognikernel {subcommand}"
+        return f"{shlex.quote(python_exe)} -m cognikernel {subcommand}"
 
-    def _toml_string(value: str | Path) -> str:
-        return json.dumps(str(value))
+    settings_path = project_path / ".claude" / "settings.json"
+    mcp_path = project_path / ".mcp.json"
+    codex_cfg_path = project_path / ".codex" / "config.toml"
+    try:
+        existing_settings, settings = _read_init_config(settings_path, json.loads)
+        _, mcp = _read_init_config(mcp_path, json.loads)
+        update_mcp = _prepare_claude_mcp(settings_path, settings, mcp_path, mcp, python_exe)
+        codex_config = _prepare_codex_mcp(codex_cfg_path, project_path, python_exe)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot initialise project settings: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-    # ── .claude/settings.json ─────────────────────────────────────────────────
-    claude_dir = project_path / ".claude"
-    claude_dir.mkdir(exist_ok=True)
-    settings_path = claude_dir / "settings.json"
-
-    settings: dict = {}
-    if settings_path.exists():
-        try:
-            settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-
-    settings["enableAllProjectMcpServers"] = True
-    settings["autoMemoryEnabled"] = False
+    settings.setdefault("autoMemoryEnabled", False)
     ck_hooks = {
         "SessionStart": [
             {
@@ -865,9 +990,20 @@ def _cmd_init(args: argparse.Namespace) -> None:
     # manage — must survive. A CK entry is any group whose every command invokes
     # `-m cognikernel hook-*`.
     settings["hooks"] = _merge_hooks(settings.get("hooks"), ck_hooks)
-    settings_path.write_text(
-        json.dumps(settings, indent=2), encoding="utf-8"
-    )
+    project_id = init_project(project_path)
+
+    # Register the worker before installing hooks that enqueue work for it.
+    try:
+        if update_mcp:
+            _write_init_config(mcp_path, json.dumps(mcp, indent=2) + "\n")
+        if codex_config is not None:
+            _write_init_config(codex_cfg_path, codex_config)
+        updated_settings = json.dumps(settings, indent=2) + "\n"
+        if updated_settings != existing_settings:
+            _write_init_config(settings_path, updated_settings)
+    except OSError as exc:
+        print(f"Cannot write project settings: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     # ── .cognikernel/config.toml — per-project overrides ──────────────────────────
     # New projects ship with hook_policy='advisory'. Strict's first-read skeleton
@@ -918,44 +1054,6 @@ def _cmd_init(args: argparse.Namespace) -> None:
             'query_time_injection = true\n',
             encoding="utf-8",
         )
-
-    # ── .mcp.json ─────────────────────────────────────────────────────────────
-    mcp_path = project_path / ".mcp.json"
-    if not mcp_path.exists():
-        mcp_path.write_text(
-            json.dumps(
-                {"mcpServers": {"cognikernel": {"type": "stdio", "command": python_exe, "args": ["-m", "cognikernel", "mcp-serve"]}}},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-    # ── .codex/config.toml — Codex MCP registration (cross-platform read path) ──
-    # Codex reads the same shared DB via the MCP server. Idempotent: create the
-    # file with our server block, or append the block to an existing config without
-    # touching the user's other settings (e.g. a `notify` they already configured).
-    codex_dir = project_path / ".codex"
-    codex_cfg_path = codex_dir / "config.toml"
-    codex_block = (
-        "[mcp_servers.cognikernel]\n"
-        f"command = {_toml_string(python_exe)}\n"
-        'args = ["-m", "cognikernel", "mcp-serve"]\n'
-        f"cwd = {_toml_string(project_path)}\n"
-        "[mcp_servers.cognikernel.env]\n"
-        f"COGNIKERNEL_PROJECT_PATH = {_toml_string(project_path)}\n"
-    )
-    if not codex_cfg_path.exists():
-        codex_dir.mkdir(exist_ok=True)
-        codex_cfg_path.write_text(
-            "# CogniKernel — Codex MCP server registration (cross-platform memory).\n"
-            + codex_block,
-            encoding="utf-8",
-        )
-    else:
-        existing_codex = codex_cfg_path.read_text(encoding="utf-8")
-        merged_codex = _merge_codex_config(existing_codex, codex_block)
-        if merged_codex != existing_codex:
-            codex_cfg_path.write_text(merged_codex, encoding="utf-8")
 
     # ── AGENTS.md — Codex read-side instruction (auto-loaded into Codex context) ─
     # Codex has no SessionStart hook, so the reliable lever is AGENTS.md: instruct
@@ -1018,10 +1116,10 @@ or any file.
     n_cmds = len(_AGENT_COMMANDS)
     print(f"Initialised project {project_id}")
     print(f"  path: {project_path}")
-    print(f"  wrote: .claude/settings.json  (hooks: SessionStart/Stop/UserPromptSubmit/SubagentStop, "
+    print(f"  configured: .claude/settings.json  (hooks: SessionStart/Stop/UserPromptSubmit/SubagentStop, "
           f"PreTool [Read/Write/Edit/MultiEdit], PostTool [Write/Edit/MultiEdit/Read/Grep])")
-    print(f"  wrote: .mcp.json              (cognikernel MCP server)")
-    print(f"  wrote: .codex/config.toml     (Codex MCP server — cross-platform)")
+    print(f"  configured: .mcp.json          (Claude MCP server)")
+    print(f"  configured: .codex/config.toml (Codex MCP server)")
     print(f"  wrote: AGENTS.md              (Codex memory instruction)")
     print(f"  wrote: CLAUDE.md              (CogniKernel trust section)")
     print(f"  wrote: .cognikernel/config.toml   (hook_policy=advisory)")
@@ -1059,16 +1157,11 @@ def _cmd_extract(args: argparse.Namespace) -> None:
     else:
         raw_input = Path(args.transcript_file).read_text(encoding="utf-8")
 
-    transcript = raw_input
     evidence_source_type = "transcript"
     if getattr(args, "codex", False):
-        from cognikernel.extraction.transcript import transcript_from_source
         evidence_source_type = "codex_rollout"
-        transcript = transcript_from_source(evidence_source_type, raw_input)
     elif getattr(args, "jsonl", False):
-        from cognikernel.extraction.transcript import transcript_from_source
         evidence_source_type = "jsonl_transcript"
-        transcript = transcript_from_source(evidence_source_type, raw_input)
 
     git_diff: str | None = None
     if getattr(args, "git_diff", None):
@@ -1078,9 +1171,8 @@ def _cmd_extract(args: argparse.Namespace) -> None:
     stats = session_end(
         args.project_path,
         session_id,
-        transcript,
+        raw_input,
         git_diff=git_diff,
-        evidence_content=raw_input,
         evidence_source_type=evidence_source_type,
         evidence_source_path="" if args.transcript_file == "-" else str(Path(args.transcript_file).resolve()),
         head_sha=getattr(args, "head_sha", None),
@@ -1170,25 +1262,54 @@ def _cmd_show(args: argparse.Namespace) -> None:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> None:
-    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
-    from cognikernel.storage.migrations import run_migrations
+    from contextlib import ExitStack
+
+    from cognikernel.integration.health import HealthCheck, run_health_checks
+    from cognikernel.storage.connection import (
+        AmbiguousProjectRegistration,
+        get_db_path,
+        get_query_connection,
+        project_registration_issues,
+        project_scope_paths,
+        resolve_project,
+    )
     from cognikernel.storage.evidence import get_evidence_summary
     from cognikernel.storage.jobs import list_jobs
+    from cognikernel.storage.migrations import NewerSchemaError
     from cognikernel.telemetry.ingest import get_cache_stats
 
     # Project-aware load (H2): doctor must diagnose the same DB the hooks use,
     # which a project-local cognikernel_dir override can relocate.
-    config = Config.load(project_path=args.project_path)
-    project_id = resolve_project_id(args.project_path, config)
-    db_path = get_db_path(config, project_id)
+    request_path = project_scope_paths(args.project_path)[0]
+    config = Config.load(project_path=request_path)
+    registration_issues = project_registration_issues(args.project_path, config)
+    try:
+        resolved = resolve_project(args.project_path, config, read_only=True)
+    except AmbiguousProjectRegistration as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    project_id = resolved.project_id
+    db_path = get_db_path(config, project_id, create_parent=False)
 
     if not db_path.exists():
+        for issue in registration_issues:
+            print(f"WARNING: {issue}", file=sys.stderr)
         print(f"ERROR: no database at {db_path}", file=sys.stderr)
         print("Run 'cognikernel init <project_path>' first.", file=sys.stderr)
         sys.exit(1)
 
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
+    with ExitStack() as inspection:
+        try:
+            conn = inspection.enter_context(get_query_connection(db_path))
+        except NewerSchemaError as exc:
+            strict = getattr(args, "strict", False)
+            output = sys.stderr if strict else sys.stdout
+            print(f"db_path    : {db_path}", file=output)
+            print(f"  [!!] schema     : {exc}", file=output)
+            print("status     : DEGRADED — schema", file=output)
+            if strict:
+                sys.exit(1)
+            return
         total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         active = conn.execute(
             "SELECT COUNT(*) FROM events WHERE archived=0 AND superseded_by IS NULL"
@@ -1228,6 +1349,7 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
         claimed_jobs = list_jobs(conn, project_id, state="claimed", limit=1000)
         retryable_jobs = list_jobs(conn, project_id, state="retryable_failure", limit=1000)
         now_ms = int(_time.time() * 1000)
+        checks = run_health_checks(conn, project_id, config, project_path=request_path)
 
     print(f"project_id : {project_id}")
     print(f"db_path    : {db_path}")
@@ -1311,10 +1433,13 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
     print()
     print("-- subsystem health -----------------------------------------")
-    from cognikernel.integration.health import run_health_checks
-    with get_connection(db_path) as conn:
-        checks = run_health_checks(conn, project_id, config,
-                                   project_path=args.project_path)
+    checks.insert(
+        1,
+        HealthCheck(
+            "registration", not registration_issues,
+            " ".join(registration_issues) or resolved.project_path,
+        ),
+    )
     name_width = max((len(c.name) for c in checks), default=12)
     for c in checks:
         mark = "OK" if c.ok else "!!"
@@ -1349,7 +1474,7 @@ def _cmd_telemetry(args: argparse.Namespace) -> None:
 def _cmd_reset(args: argparse.Namespace) -> None:
     if not args.yes:
         answer = input(
-            f"Delete ALL events for {Path(args.project_path).resolve()}? [y/N] "
+            f"Clear stored memory and session data for {Path(args.project_path).resolve()}? [y/N] "
         )
         if answer.strip().lower() != "y":
             print("Aborted.")
@@ -1357,6 +1482,7 @@ def _cmd_reset(args: argparse.Namespace) -> None:
 
     from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
     from cognikernel.storage.migrations import run_migrations
+    from cognikernel.storage.reset import reset_project_store
 
     # Project-aware load (H2): reset must clear the DB the hooks write to, not
     # the default-dir DB a project-local cognikernel_dir override moved away from.
@@ -1366,55 +1492,35 @@ def _cmd_reset(args: argparse.Namespace) -> None:
 
     with get_connection(db_path) as conn:
         run_migrations(conn)
-        # Memory + ingest state.
-        conn.execute("DELETE FROM extraction_job_acks")
-        conn.execute("DELETE FROM extraction_jobs")
-        conn.execute("DELETE FROM enrichment_jobs")
-        conn.execute("DELETE FROM event_provenance")
-        conn.execute("DELETE FROM event_embeddings")
-        conn.execute("DELETE FROM events")
-        conn.execute("DELETE FROM state_projections")
-        conn.execute("DELETE FROM extraction_failures")
-        conn.execute("DELETE FROM raw_evidence")
-        conn.execute("DELETE FROM ingest_cursors")
-        # Symbol graph — `cognikernel show` renders skeleton/component-map from these;
-        # a reset that leaves them makes show look "not reset" (user-reported).
-        conn.execute("DELETE FROM symbol_nodes")
-        conn.execute("DELETE FROM symbol_edges")
-        conn.execute("DELETE FROM symbol_files")
-        # Session-scoped caches + telemetry.
-        conn.execute("DELETE FROM grep_cache")
-        conn.execute("DELETE FROM read_session_cache")
-        conn.execute("DELETE FROM denied_reads")
-        conn.execute("DELETE FROM api_telemetry")
-        # Keep schema/projection versions AND project_path (resources need it;
-        # deleting it broke render_state-by-project-id until the next init).
-        conn.execute(
-            "DELETE FROM meta WHERE key NOT IN "
-            "('schema_version', 'projection_version', 'project_path')"
-        )
-        conn.commit()
+        reset_project_store(conn)
 
-    print(f"Reset complete for project {project_id} (all 17 data tables cleared).")
+    print(f"Reset complete for project {project_id}.")
+
+
+def _inspection_store(project_path: str) -> tuple[Config, str, Path]:
+    from cognikernel.storage.connection import get_db_path, resolve_project_id
+
+    config = Config.load(project_path=project_path)
+    project_id = resolve_project_id(project_path, config, read_only=True)
+    db_path = get_db_path(config, project_id, create_parent=False)
+    if not db_path.exists():
+        print(f"No database found for {Path(project_path).resolve()}", file=sys.stderr)
+        sys.exit(1)
+    return config, project_id, db_path
 
 
 def _cmd_failures(args: argparse.Namespace) -> None:
     import datetime
-    from cognikernel.integration.session import replay_job
-    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
+
+    from cognikernel.storage.connection import get_query_connection
     from cognikernel.storage.events import get_extraction_failures
     from cognikernel.storage.jobs import list_jobs
-    from cognikernel.storage.migrations import run_migrations
 
-    config = Config.load(project_path=args.project_path)
-    project_id = resolve_project_id(args.project_path, config)
-    db_path = get_db_path(config, project_id)
-
-    if not db_path.exists():
-        print(f"No database found for {Path(args.project_path).resolve()}", file=sys.stderr)
-        sys.exit(1)
+    config, project_id, db_path = _inspection_store(args.project_path)
 
     if getattr(args, "replay", None) is not None:
+        from cognikernel.integration.session import replay_job
+
         try:
             stats = replay_job(args.project_path, args.replay, config=config)
         except ValueError as exc:
@@ -1430,8 +1536,7 @@ def _cmd_failures(args: argparse.Namespace) -> None:
         print(json.dumps(stats, indent=2))
         return
 
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
+    with get_query_connection(db_path) as conn:
         failures = get_extraction_failures(conn, project_id, limit=args.limit)
         dead_jobs = list_jobs(conn, project_id, state="dead_lettered", limit=args.limit)
 
@@ -1468,8 +1573,7 @@ def _cmd_failures(args: argparse.Namespace) -> None:
 def _cmd_show_as_of(args: argparse.Namespace) -> None:
     """S5 T-503: the belief set at a past time, with its horizon stated."""
     from cognikernel.integration.as_of import explain_as_of, parse_when, render_as_of
-    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
-    from cognikernel.storage.migrations import run_migrations
+    from cognikernel.storage.connection import get_query_connection
 
     try:
         at, label = parse_when(args.as_of, args.project_path)
@@ -1477,15 +1581,8 @@ def _cmd_show_as_of(args: argparse.Namespace) -> None:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    config = Config.load(project_path=args.project_path)
-    project_id = resolve_project_id(args.project_path, config)
-    db_path = get_db_path(config, project_id)
-    if not db_path.exists():
-        print(f"No database found for {Path(args.project_path).resolve()}", file=sys.stderr)
-        sys.exit(1)
-
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
+    _, project_id, db_path = _inspection_store(args.project_path)
+    with get_query_connection(db_path) as conn:
         data = explain_as_of(conn, project_id, at, label)
 
     if args.as_json:
@@ -1500,8 +1597,7 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
     import re
 
     from cognikernel.integration.explain_recall import explain_recall, render_explain
-    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
-    from cognikernel.storage.migrations import run_migrations
+    from cognikernel.storage.connection import get_query_connection
 
     claim_id = None
     if args.claim:
@@ -1511,12 +1607,7 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
             sys.exit(1)
         claim_id = int(match.group(1))
 
-    config = Config.load(project_path=args.project_path)
-    project_id = resolve_project_id(args.project_path, config)
-    db_path = get_db_path(config, project_id)
-    if not db_path.exists():
-        print(f"No database found for {Path(args.project_path).resolve()}", file=sys.stderr)
-        sys.exit(1)
+    config, project_id, db_path = _inspection_store(args.project_path)
 
     # An explicit wait, like `cognikernel warm`: the explanation should show the
     # dense axis a warm session uses. --model-wait 0 shows what a cold hook sees.
@@ -1528,8 +1619,7 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
         except Exception:
             pass  # reported as "not loaded" in the explanation
 
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
+    with get_query_connection(db_path) as conn:
         data = explain_recall(conn, project_id, args.query, config, limit=args.limit,
                               per_axis=args.per_axis, claim_id=claim_id, session_id=args.session)
 
@@ -1542,19 +1632,10 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
 def _cmd_why(args: argparse.Namespace) -> None:
     """S5 T-502: explain a claim — the answer a summary-based memory cannot give."""
     from cognikernel.integration.why import explain_claims, render_claims
-    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
-    from cognikernel.storage.migrations import run_migrations
+    from cognikernel.storage.connection import get_query_connection
 
-    config = Config.load(project_path=args.project_path)
-    project_id = resolve_project_id(args.project_path, config)
-    db_path = get_db_path(config, project_id)
-
-    if not db_path.exists():
-        print(f"No database found for {Path(args.project_path).resolve()}", file=sys.stderr)
-        sys.exit(1)
-
-    with get_connection(db_path) as conn:
-        run_migrations(conn)
+    _, project_id, db_path = _inspection_store(args.project_path)
+    with get_query_connection(db_path) as conn:
         claims = explain_claims(conn, project_id, args.subject, limit=args.limit)
 
     if args.as_json:

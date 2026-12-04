@@ -76,14 +76,20 @@ jobs:
     # way PyPI does, then asserts the tree-sitter-backed extractors actually
     # produce symbols. Extraction fails open, so a smoke import is not enough —
     # the assertion has to look at the output.
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
       - name: Install from source with unpinned resolution
-        run: python -m pip install --upgrade pip && python -m pip install .
+        run: python -m pip install .
       - name: Report resolved dependency versions
         run: python -c "import importlib.metadata as m; [print(p, m.version(p)) for p in ('tree-sitter', 'tree-sitter-language-pack', 'mcp')]"
       - name: Assert the MCP server starts and lists its tools
@@ -91,24 +97,20 @@ jobs:
         # pinned mcp 1.x, so every other job stayed green while a fresh install's
         # MCP server exited at startup and Claude Code dropped the memory tools.
         # Start the real server over stdio, the way Claude Code does.
-        run: |
-          mkdir -p "$RUNNER_TEMP/mcp-check" && cd "$RUNNER_TEMP/mcp-check"
-          python "$GITHUB_WORKSPACE/.github/scripts/check_mcp_server.py"
+        working-directory: ${{ runner.temp }}
+        run: python "${{ github.workspace }}/.github/scripts/check_mcp_server.py"
+      - name: Check out the schema-22 runtime for the upgrade fixture
+        uses: actions/checkout@v4
+        with:
+          ref: e97221f528ee21f53dbc77180fa390bdbf4ba188
+          path: .compat/schema-22
+          sparse-checkout: src
+          persist-credentials: false
+      - name: Verify packaged upgrade and cross-harness recovery
+        working-directory: ${{ runner.temp }}
+        run: >-
+          python "${{ github.workspace }}/.github/scripts/check_upgrade_recovery.py"
+          --legacy-src "${{ github.workspace }}/.compat/schema-22/src"
       - name: Assert TS/JS extraction actually yields symbols
-        run: |
-          python - <<'PY'
-          import sys
-          from cognikernel.symbols.extractor import EXTRACTORS, typescript_support_status
-
-          ok, detail = typescript_support_status()
-          if not ok:
-              sys.exit(f"typescript_support_status() is False: {detail}")
-
-          src = 'export class Widget extends Base { render(): void {} }'
-          for ext in (".ts", ".tsx", ".js", ".jsx"):
-              nodes, _edges = EXTRACTORS[ext].extract("a" + ext, src, "p", frozenset())
-              names = {(n.node_type, n.name) for n in nodes}
-              if ("class", "Widget") not in names:
-                  sys.exit(f"{ext}: expected class Widget, got {names}")
-          print("fresh-install extraction OK for .ts/.tsx/.js/.jsx")
-          PY
+        working-directory: ${{ runner.temp }}
+        run: python "${{ github.workspace }}/.github/scripts/check_symbol_extraction.py"

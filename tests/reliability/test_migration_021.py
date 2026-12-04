@@ -249,7 +249,7 @@ class TestNoTransactionControlInMigrationFiles:
             f"migration file(s) contain BEGIN/COMMIT/PRAGMA/VACUUM as real "
             f"statements, not just in comments — the runner's own transaction "
             f"wrapper (BEGIN;...COMMIT;) would then double up or the "
-            f"transaction-incompatible statement would break executescript: "
+            f"statement would fail in the migration transaction: "
             f"{offenders}"
         )
 

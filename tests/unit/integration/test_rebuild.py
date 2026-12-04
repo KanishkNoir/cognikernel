@@ -1,6 +1,7 @@
 """Tests for cognikernel.integration.session.rebuild_from_raw (sidecar mode)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,7 @@ class TestDryRun:
     ) -> None:
         result = rebuild_from_raw(project_path, dry_run=True, config=cfg)
         assert result["evidence_count"] == 0
+        assert not cfg.projects_dir.exists()
 
 
 # ── sidecar creation ──────────────────────────────────────────────────────────
@@ -144,6 +146,115 @@ class TestSidecarCreation:
 # ── content integrity ─────────────────────────────────────────────────────────
 
 class TestContentIntegrity:
+    def test_sidecar_preserves_equal_chunks_at_different_positions(
+        self, project_path: Path, cfg: Config
+    ) -> None:
+        from cognikernel.storage.evidence import load_full_transcript, store_evidence
+
+        project_id = hash_project_path(project_path)
+        with get_connection(get_db_path(cfg, project_id)) as conn:
+            run_migrations(conn)
+            chunk = b"We decided to use SQLite for local storage.\n"
+            root = store_evidence(conn, project_id, "s", "transcript", chunk)
+            tail = store_evidence(
+                conn, project_id, "s", "transcript", chunk, prev_evidence_id=root
+            )
+            conn.execute("UPDATE raw_evidence SET llm_extractor_version='old' WHERE id=?", (tail,))
+            conn.commit()
+            original = conn.execute("SELECT * FROM raw_evidence ORDER BY id").fetchall()
+
+        result = rebuild_from_raw(project_path, config=cfg)
+        with get_connection(Path(result["sidecar_path"])) as conn:
+            assert conn.execute("SELECT * FROM raw_evidence ORDER BY id").fetchall() == original
+            assert load_full_transcript(conn, tail) == chunk * 2
+
+    def test_partial_rebuild_copies_ancestors_and_linked_diff(self, project_path, cfg, monkeypatch):
+        from cognikernel.extraction import pipeline
+        from cognikernel.storage.evidence import load_evidence, load_full_transcript
+
+        prefix = "\n".join(f"Status update {i}" for i in range(26)) + "\n"
+        root = session_end(project_path, "s", prefix, config=cfg)["evidence_id"]
+        head = "a" * 40
+        diff = "diff --git a/archive.py b/archive.py\n"
+        full_text = prefix + TRANSCRIPT_A
+        tail = session_end(project_path, "s", full_text, config=cfg, git_diff=diff, head_sha=head)
+        cutoff = tail["evidence_id"] - 1
+        original_extract = pipeline.extract_session
+        inputs = []
+
+        def record_input(transcript, meta, git_diff=None, **kwargs):
+            inputs.append((transcript, git_diff))
+            return original_extract(transcript, meta, git_diff=git_diff, **kwargs)
+
+        monkeypatch.setattr(pipeline, "extract_session", record_input)
+        result = rebuild_from_raw(project_path, since_evidence_id=cutoff, config=cfg)
+        assert result["evidence_count"] == 1
+        assert result["errors"] == 0
+        assert inputs == [("\n".join(full_text.splitlines()[6:]), diff)]
+        with get_connection(Path(result["sidecar_path"])) as conn:
+            evidence = load_evidence(conn, tail["evidence_id"])
+            assert evidence.prev_evidence_id == root
+            assert load_full_transcript(conn, evidence.id).decode().rstrip("\n") == full_text
+            assert load_evidence(conn, evidence.metadata["git_diff_evidence_id"]).content == diff.encode()
+            events = conn.execute("SELECT DISTINCT evidence_id, captured_at_sha FROM events").fetchall()
+            assert [tuple(row) for row in events] == [(evidence.id, head)]
+
+    def test_rebuild_reports_bad_evidence_and_continues(self, seeded_project):
+        project_path, cfg = seeded_project
+        with get_connection(get_db_path(cfg, hash_project_path(project_path))) as conn, conn:
+            conn.execute("UPDATE raw_evidence SET content_blob=x'00' WHERE session_id='sess1'")
+        result = rebuild_from_raw(project_path, config=cfg)
+        assert result["errors"] == 1
+        assert result["sessions_processed"] == 1
+        assert result["total_inserted"] > 0
+
+    def test_rebuild_reports_missing_chain_predecessor(self, seeded_project):
+        project_path, cfg = seeded_project
+        with get_connection(get_db_path(cfg, hash_project_path(project_path))) as conn, conn:
+            conn.execute("UPDATE raw_evidence SET prev_evidence_id=9999 WHERE session_id='sess1'")
+
+        result = rebuild_from_raw(project_path, config=cfg)
+
+        assert result["errors"] == 1
+        with get_connection(Path(result["sidecar_path"])) as conn:
+            assert conn.execute(
+                "SELECT prev_evidence_id FROM raw_evidence WHERE session_id='sess1'"
+            ).fetchone()[0] == 9999
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE session_id='sess1'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE session_id='sess2'").fetchone()[0] > 0
+
+    def test_preview_and_rebuild_leave_legacy_source_file_untouched(self, project_path, cfg, tmp_path, monkeypatch):
+        import shutil
+        import zlib
+
+        from cognikernel.storage import migrations
+
+        legacy_migrations = tmp_path / "legacy"
+        legacy_migrations.mkdir()
+        for migration in sorted(migrations._MIGRATIONS_DIR.glob("*.sql"))[:5]:
+            shutil.copyfile(migration, legacy_migrations / migration.name)
+        project_id = hash_project_path(project_path)
+        db_path = get_db_path(cfg, project_id)
+        with monkeypatch.context() as patch, get_connection(db_path) as conn, conn:
+            patch.setattr(migrations, "_MIGRATIONS_DIR", legacy_migrations)
+            run_migrations(conn)
+            conn.execute(
+                """INSERT INTO raw_evidence (project_id, session_id, source_type, captured_at,
+                       content_sha256, content_encoding, content_blob, original_size_bytes,
+                       stored_size_bytes, metadata)
+                   VALUES (?, 'legacy', 'transcript', 1, 'digest', 'zlib', ?, 0, 0, ?)""",
+                (project_id, zlib.compress(TRANSCRIPT_A.encode()), json.dumps({"head_sha": "a" * 40})),
+            )
+        before = db_path.read_bytes(), db_path.stat().st_mtime_ns
+
+        preview = rebuild_from_raw(project_path, dry_run=True, config=cfg)
+        assert preview["evidence_count"] == 1
+        assert (db_path.read_bytes(), db_path.stat().st_mtime_ns) == before
+        result = rebuild_from_raw(project_path, config=cfg)
+        assert result["evidence_count"] == 1
+        assert result["total_inserted"] > 0
+        assert (db_path.read_bytes(), db_path.stat().st_mtime_ns) == before
+
     def test_sidecar_has_events(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
@@ -331,6 +442,7 @@ class TestEmptyProject:
         assert result["evidence_count"] == 0
         assert result["errors"] == 0
         assert Path(result["sidecar_path"]).exists()
+        assert not (cfg.projects_dir / f"{hash_project_path(project_path)}.db").exists()
 
     def test_rebuild_empty_project_zero_events(
         self, project_path: Path, cfg: Config

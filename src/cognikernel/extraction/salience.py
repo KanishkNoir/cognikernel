@@ -46,10 +46,11 @@ _lock = threading.Lock()
 _loaded = False
 _labels: tuple[str, ...] | None = None
 _W = None  # numpy array (385, C)
+_head_sha256: str | None = None
 
 
 def _load_head() -> bool:
-    global _loaded, _labels, _W
+    global _loaded, _labels, _W, _head_sha256
     with _lock:
         if _loaded:
             return _W is not None
@@ -62,6 +63,9 @@ def _load_head() -> bool:
             data = np.load(_HEAD_PATH, allow_pickle=False)
             _labels = tuple(str(x) for x in data["labels"])
             _W = data["W"].astype("float32")
+            from cognikernel.utils.model_artifacts import file_sha256
+
+            _head_sha256 = file_sha256(_HEAD_PATH)
             return True
         except Exception:
             _W = None
@@ -85,6 +89,10 @@ def is_available() -> bool:
 def expects_context() -> bool:
     """v1 (frozen head) is never trained on role+context-composed input."""
     return False
+
+
+def loaded_fingerprints() -> dict[str, str]:
+    return {"head.npz": _head_sha256} if _head_sha256 is not None else {}
 
 
 def classify_scored(text: str) -> Optional[tuple[str, float]]:

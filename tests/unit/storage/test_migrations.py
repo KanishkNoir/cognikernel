@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -370,7 +371,7 @@ class TestMigration021BeliefHistory:
                     "SELECT value FROM meta WHERE key = 'schema_version'"
                 ).fetchone()[0]
             )
-        assert version == 22 == EXPECTED_SCHEMA_VERSION
+        assert version == EXPECTED_SCHEMA_VERSION
 
     def test_upgrading_a_real_v20_store_preserves_existing_rows(
         self, tmp_path: Path
@@ -542,3 +543,12 @@ class TestMigration022TelemetryRoundTrips:
         ).fetchone()
         conn.close()
         assert tuple(row) == (600, 300, 90000, 30, 0, 0, 0, 0, "per_line_legacy")
+def test_migrations_reject_newer_schema_before_bootstrap() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        future = str(EXPECTED_SCHEMA_VERSION + 1)
+        conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (future,))
+        conn.commit()
+        with pytest.raises(RuntimeError, match="newer than this runtime supports"):
+            run_migrations(conn)
+        assert conn.execute("SELECT * FROM meta").fetchall() == [("schema_version", future)]

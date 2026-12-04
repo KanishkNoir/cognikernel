@@ -117,7 +117,7 @@ class TestInvalidateProjection:
         invalidate_projection(conn, "proj1")
         loaded = load_projection(conn, "proj1")
         assert loaded is not None
-        # -1 matches merge._invalidate_projection_inner and forces a rebuild
+        # The sentinel forces a rebuild
         # even for a store whose events were all deleted.
         assert loaded.event_id_high_water == -1
 

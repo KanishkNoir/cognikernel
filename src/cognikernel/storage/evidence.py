@@ -36,12 +36,15 @@ def store_evidence(
     metadata: dict[str, Any] | None = None,
     captured_at: int | None = None,
     prev_evidence_id: int | None = None,
+    *,
+    commit: bool = True,
 ) -> int:
     """Store compressed source evidence and return its stable row id.
 
-    `prev_evidence_id` chains this chunk to the previous one for delta evidence
-    (I3). NULL = chain root (full content). Reconstruction: follow the chain
-    root→leaf, concatenate all content_blob bytes to recover the full transcript.
+    A retry reuses the row for the same project, session, source type, bytes
+    and predecessor. Identical bytes can occur at different positions or in
+    different sessions. A NULL predecessor identifies a full capture.
+    Pass commit=False when capturing evidence and queueing it in one transaction.
     """
     content_bytes = content.encode("utf-8") if isinstance(content, str) else content
     captured = captured_at if captured_at is not None else int(time.time() * 1000)
@@ -51,11 +54,12 @@ def store_evidence(
 
     conn.execute(
         """
-        INSERT OR IGNORE INTO raw_evidence
+        INSERT INTO raw_evidence
             (project_id, session_id, source_type, source_path, captured_at,
              content_sha256, content_encoding, content_blob,
              original_size_bytes, stored_size_bytes, metadata, prev_evidence_id)
         VALUES (?, ?, ?, ?, ?, ?, 'zlib', ?, ?, ?, ?, ?)
+        ON CONFLICT DO NOTHING
         """,
         (
             project_id,
@@ -71,11 +75,16 @@ def store_evidence(
             prev_evidence_id,
         ),
     )
-    conn.commit()
     row = conn.execute(
-        "SELECT id FROM raw_evidence WHERE project_id=? AND content_sha256=?",
-        (project_id, digest),
+        """
+        SELECT id FROM raw_evidence
+        WHERE project_id=? AND session_id=? AND source_type=?
+          AND content_sha256=? AND prev_evidence_id IS ?
+        """,
+        (project_id, session_id, source_type, digest, prev_evidence_id),
     ).fetchone()
+    if commit:
+        conn.commit()
     return row["id"]
 
 

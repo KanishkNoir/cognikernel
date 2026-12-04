@@ -150,13 +150,13 @@ class TestApplyDecayPass:
         row = conn.execute("SELECT weight FROM events WHERE content_hash = 'h1'").fetchone()
         assert row["weight"] >= 0.0
 
-    def test_meta_row_written_for_idempotency(self, conn: sqlite3.Connection) -> None:
+    def test_receipt_written_for_idempotency(self, conn: sqlite3.Connection) -> None:
         apply_decay_pass(conn, "proj1", "sess_new")
         row = conn.execute(
-            "SELECT value FROM meta WHERE key = 'last_decay_session:proj1'"
+            "SELECT session_id FROM session_decay_receipts WHERE project_id='proj1'"
         ).fetchone()
         assert row is not None
-        assert row["value"] == "sess_new"
+        assert row["session_id"] == "sess_new"
 
 
 class TestArchivedAt:

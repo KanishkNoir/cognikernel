@@ -1,5 +1,6 @@
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from cognikernel.storage.connection import (
     project_paths_equivalent,
     resolve_project_id,
 )
-from cognikernel.config import Config
+from cognikernel.config import EXPECTED_SCHEMA_VERSION, Config
 
 
 class TestPragmas:
@@ -46,6 +47,22 @@ class TestPragmas:
 
 
 class TestConnectionLifecycle:
+    def test_guard_reads_newer_schema_from_uncheckpointed_wal(self, tmp_db: Path) -> None:
+        wal = tmp_db.with_name(tmp_db.name + "-wal")
+        with closing(sqlite3.connect(tmp_db)) as owner, owner:
+            owner.execute("PRAGMA wal_autocheckpoint=0")
+            owner.execute(
+                "UPDATE meta SET value=? WHERE key='schema_version'",
+                (str(EXPECTED_SCHEMA_VERSION + 1),),
+            )
+            owner.commit()
+            before_db, before_wal = tmp_db.read_bytes(), wal.read_bytes()
+            assert before_wal
+            with pytest.raises(RuntimeError, match="newer than this runtime supports"):
+                with get_connection(tmp_db):
+                    pytest.fail("A writable connection was handed to the caller")
+            assert (tmp_db.read_bytes(), wal.read_bytes()) == (before_db, before_wal)
+
     def test_row_factory_is_set(self, tmp_db: Path) -> None:
         with get_connection(tmp_db) as conn:
             row = conn.execute("SELECT 1 AS val").fetchone()
@@ -115,7 +132,36 @@ class TestHashProjectPath:
             )
             conn.commit()
 
+        # A damaged registration in another legacy DB must not prevent lookup.
+        with get_connection(cfg.projects_dir / "bad.db") as conn, conn:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO meta VALUES ('project_path', x'00')")
+
         assert resolve_project_id("/mnt/c/Users/Admin/repo", cfg) == "existing12345678"
+
+    def test_multiple_legacy_aliases_are_reported_without_writing_files(self, tmp_path: Path) -> None:
+        from cognikernel.storage.connection import (
+            AmbiguousProjectRegistration,
+            project_registration_issues,
+        )
+
+        cfg = Config(cognikernel_dir=tmp_path / "data")
+        target = tmp_path / "checkout"
+        target.mkdir()
+        for project_id in ("from-windows", "from-wsl"):
+            db_path = get_db_path(cfg, project_id)
+            with get_connection(db_path) as conn, conn:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute("INSERT INTO meta VALUES ('project_path', ?)", (str(target),))
+        before = {db.name: db.read_bytes() for db in cfg.projects_dir.glob("*.db")}
+
+        issues = project_registration_issues(target, cfg)
+        assert len(issues) == 1
+        assert "from-windows" in issues[0] and "from-wsl" in issues[0]
+        with pytest.raises(AmbiguousProjectRegistration, match="Multiple project stores"):
+            resolve_project_id(target, cfg, read_only=True)
+        assert {db.name: db.read_bytes() for db in cfg.projects_dir.glob("*.db")} == before
+        assert not (cfg.projects_dir / "_path_keys.json").exists()
 
 
 class TestRepoRootAnchoring:
@@ -258,15 +304,8 @@ class TestRepoRootAnchoring:
             raise PermissionError("no access")
 
         monkeypatch.setattr(conn_mod.Path, "exists", boom)
-        conn_mod._ROOT_CACHE.clear()
-        try:
-            plain = tmp_path / "somewhere"
-            # project_root directly: patching Path.exists globally would also
-            # break the store-existence checks in resolve_project_id, which
-            # would prove nothing about the walk.
-            assert conn_mod.project_root(plain) == plain.resolve()
-        finally:
-            conn_mod._ROOT_CACHE.clear()
+        plain = tmp_path / "somewhere"
+        assert conn_mod.project_root(plain) == plain.resolve()
 
     def test_a_dot_git_FILE_counts_as_a_root(self, tmp_path: Path) -> None:
         """Worktrees and submodules record `.git` as a FILE pointing elsewhere,
@@ -279,11 +318,7 @@ class TestRepoRootAnchoring:
         (root / ".git").write_text(
             "gitdir: /elsewhere/.git/worktrees/wt", encoding="utf-8"
         )
-        conn_mod._ROOT_CACHE.clear()
-        try:
-            assert conn_mod.project_root(root / "pkg") == root.resolve()
-        finally:
-            conn_mod._ROOT_CACHE.clear()
+        assert conn_mod.project_root(root / "pkg") == root.resolve()
 
     def test_the_walk_stops_at_the_nearest_root(self, tmp_path: Path) -> None:
         """A repo inside a repo (a submodule checkout) belongs to the INNER
@@ -296,11 +331,7 @@ class TestRepoRootAnchoring:
         (inner / "src").mkdir(parents=True)
         (outer / ".git").mkdir()
         (inner / ".git").mkdir()
-        conn_mod._ROOT_CACHE.clear()
-        try:
-            assert conn_mod.project_root(inner / "src") == inner.resolve()
-        finally:
-            conn_mod._ROOT_CACHE.clear()
+        assert conn_mod.project_root(inner / "src") == inner.resolve()
 
 
 class TestGetDbPath:
@@ -308,6 +339,12 @@ class TestGetDbPath:
         config = Config(cognikernel_dir=tmp_path / "cognikernel")
         db_path = get_db_path(config, "abc123")
         assert db_path.parent.exists()
+
+    def test_can_resolve_without_creating_parent_directory(self, tmp_path: Path) -> None:
+        config = Config(cognikernel_dir=tmp_path / "cognikernel")
+        db_path = get_db_path(config, "abc123", create_parent=False)
+        assert db_path == config.projects_dir / "abc123.db"
+        assert not db_path.parent.exists()
 
     def test_returns_db_extension(self, tmp_path: Path) -> None:
         config = Config(cognikernel_dir=tmp_path / "cognikernel")

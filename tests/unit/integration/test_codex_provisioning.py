@@ -73,6 +73,16 @@ class TestInitProvisionsCodex:
         agents = (project / "AGENTS.md").read_text(encoding="utf-8")
         assert "My agent rules" in agents and "CogniKernel" in agents
 
+    def test_preserves_custom_server_configuration(self, project: Path):
+        path = project / ".codex" / "config.toml"
+        path.parent.mkdir()
+        original = b'[mcp_servers.cognikernel]\ncommand = "custom-worker"\nargs = ["serve"]\n'
+        path.write_bytes(original)
+
+        _cmd_init(argparse.Namespace(project_path=str(project), no_warm=True))
+
+        assert path.read_bytes() == original
+
 
 class TestCheckCodex:
     def test_disabled_is_healthy(self):

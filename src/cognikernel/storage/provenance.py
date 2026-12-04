@@ -16,6 +16,7 @@ how recalled history ended up attributed to the wrong session.
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -171,15 +172,27 @@ def claim_provenance(conn: sqlite3.Connection, event_id: int) -> list[dict[str, 
         SELECT p.raw_evidence_id AS evidence_id,
                r.session_id, r.source_type, r.source_path, r.captured_at,
                p.extractor_version, p.matched_phrase, p.sentence_index,
-               p.window_start, p.window_end, p.confidence, p.transformation_notes
+               p.window_start, p.window_end, p.confidence, p.transformation_notes,
+               m.policy
         FROM event_provenance p
         JOIN raw_evidence r ON r.id = p.raw_evidence_id
+        LEFT JOIN evidence_merge_receipts m ON m.evidence_id = p.raw_evidence_id
         WHERE p.event_id = ?
         ORDER BY r.captured_at, p.raw_evidence_id
         """,
         (event_id,),
     ).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        provenance = dict(row)
+        encoded = provenance["policy"]
+        try:
+            decoded = json.loads(encoded) if encoded else None
+        except (ValueError, TypeError):
+            decoded = None
+        provenance["policy"] = decoded if isinstance(decoded, dict) else None
+        result.append(provenance)
+    return result
 
 
 def claim_transitions(conn: sqlite3.Connection, event_ids: list[int | None]) -> dict[int, dict[str, Any]]:

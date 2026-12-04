@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
 
 import pytest
 
@@ -131,6 +132,168 @@ def test_recall_results_carry_no_session_labels(tmp_path, monkeypatch) -> None:
     assert any("nightly" in line for line in out.splitlines())
     assert "S2 · 09-12" not in out and "S1 · 09-11" not in out
     assert first not in out and second not in out
+
+
+@pytest.mark.parametrize("with_fts", [True, False])
+def test_queries_use_read_only_store_with_lexical_or_structural_memory(tmp_path, monkeypatch, with_fts):
+    from cognikernel.config import Config
+    from cognikernel.storage.connection import get_connection, get_db_path, hash_project_path
+
+    project, _, _, ids = _two_session_project(tmp_path, monkeypatch)
+    db = get_db_path(Config.load(project_path=project), hash_project_path(project))
+    with get_connection(db) as writer:
+        with writer:
+            writer.execute(
+                "UPDATE events SET payload=json_set(payload, '$.affected_files', json_array('db.py')) "
+                "WHERE id IN (?, ?)", (ids["primary"], ids["nightly"]),
+            )
+            if not with_fts:
+                writer.execute("UPDATE meta SET value='0' WHERE key='fts_enabled'")
+        writer.execute("PRAGMA journal_mode=DELETE")
+    if not with_fts:
+        monkeypatch.setattr("cognikernel.storage.fts.fts_available", lambda conn: False)
+
+    connect = sqlite3.connect
+    opens = []
+
+    def readonly_only(database, *args, **kwargs):
+        assert kwargs.get("uri") and "mode=ro" in database, "Query opened a writable connection"
+        opens.append(database)
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", readonly_only)
+    before = db.read_bytes()
+    original_mode = stat.S_IMODE(db.stat().st_mode)
+    db.chmod(stat.S_IREAD)
+    try:
+        recalled = recall_memory(project, "primary database")
+        related = find_related_memory(project, "primary database")
+    finally:
+        db.chmod(original_mode)
+    assert "Use PostgreSQL for the primary database" in recalled
+    assert "nightly" in related and "structural" in related
+    assert len(opens) == 2
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize(("command", "options", "expected", "opens"), [
+    ("doctor", ("--strict",), "status     : OK", 2),
+    ("failures", (), "example extraction failure", 1),
+    ("show", ("--as-of", "2026-09-11"), "Use PostgreSQL", 1),
+    ("explain-recall", ("primary database", "--model-wait", "0"), "Use PostgreSQL", 1),
+    ("why", ("primary database",), "Use PostgreSQL", 1),
+])
+def test_cli_inspection_opens_current_store_read_only(
+    tmp_path, monkeypatch, capsys, command, options, expected, opens,
+):
+    import sys
+
+    from cognikernel.config import Config
+    from cognikernel.integration import health
+    from cognikernel.integration.cli import main
+    from cognikernel.storage.connection import get_connection, get_db_path, hash_project_path
+    from cognikernel.storage.events import insert_extraction_failure
+
+    project, session, _, _ = _two_session_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(health, "check_symbol_extraction", lambda: health.HealthCheck("symbols", True, "available"))
+    project_id = hash_project_path(project)
+    db = get_db_path(Config.load(project_path=project), project_id)
+    with get_connection(db) as writer:
+        insert_extraction_failure(writer, project_id, session, "extract", "example extraction failure", "")
+        writer.execute("PRAGMA journal_mode=DELETE")
+
+    connect = sqlite3.connect
+    paths = []
+
+    def connect_read_only(database, *args, **kwargs):
+        assert kwargs.get("uri") and "mode=ro" in database
+        paths.append(database)
+        return connect(database, *args, **kwargs)
+
+    before = db.read_bytes()
+    monkeypatch.setattr(sqlite3, "connect", connect_read_only)
+    monkeypatch.setattr(sys, "argv", ["cognikernel", command, project, *options])
+    main()
+
+    assert expected in capsys.readouterr().out
+    # Doctor also inspects the on-disk project registration.
+    assert paths == [db.resolve().as_uri() + "?mode=ro"] * opens
+    assert db.read_bytes() == before
+
+
+def test_recall_migrates_a_populated_older_store(tmp_path, monkeypatch):
+    from shutil import copyfile
+
+    from cognikernel.config import EXPECTED_SCHEMA_VERSION, Config
+    from cognikernel.integration.session import init_project
+    from cognikernel.model import Event
+    from cognikernel.storage import migrations
+    from cognikernel.storage.connection import get_connection, get_db_path, get_readonly_connection
+    from cognikernel.storage.events import insert_event
+
+    project = tmp_path / "project"
+    project.mkdir()
+    config = Config(cognikernel_dir=tmp_path / "data")
+    old_migrations = tmp_path / "schema22"
+    old_migrations.mkdir()
+    for source in migrations._MIGRATIONS_DIR.glob("*.sql"):
+        if int(source.name.split("_", 1)[0]) <= 22:
+            copyfile(source, old_migrations / source.name)
+    with monkeypatch.context() as seed:
+        seed.setattr(migrations, "_MIGRATIONS_DIR", old_migrations)
+        project_id = init_project(project, config=config)
+    db = get_db_path(config, project_id)
+    with get_connection(db) as conn:
+        assert migrations.read_schema_version(conn) == 22
+        insert_event(conn, Event(
+            project_id, "old", "DECISION", {"description": "Use PostgreSQL for billing."}, "legacy-claim",
+        ))
+
+    assert "PostgreSQL" in recall_memory(str(project), "billing", config=config)
+    with get_readonly_connection(db) as conn:
+        assert migrations.read_schema_version(conn) == EXPECTED_SCHEMA_VERSION
+        assert conn.execute("SELECT content_hash FROM events").fetchone()[0] == "legacy-claim"
+
+
+def test_recall_repairs_fts_when_available_again(tmp_path, monkeypatch):
+    from cognikernel.config import Config
+    from cognikernel.storage.connection import (
+        get_connection,
+        get_db_path,
+        get_readonly_connection,
+        hash_project_path,
+    )
+    from cognikernel.storage.fts import fts_enabled
+
+    project, _, _, _ = _two_session_project(tmp_path, monkeypatch)
+    db = get_db_path(Config.load(project_path=project), hash_project_path(project))
+    with get_connection(db) as writer, writer:
+        writer.execute("DROP TABLE events_fts")
+        writer.execute("UPDATE meta SET value='0' WHERE key='fts_enabled'")
+
+    assert "PostgreSQL" in recall_memory(project, "primary database")
+    with get_readonly_connection(db) as conn:
+        assert fts_enabled(conn)
+        assert conn.execute("SELECT COUNT(*) FROM events_fts").fetchone()[0] == 3
+
+
+def test_queries_report_newer_schema_without_writing(tmp_path, monkeypatch):
+    from cognikernel.config import EXPECTED_SCHEMA_VERSION, Config
+    from cognikernel.storage.connection import get_connection, get_db_path, hash_project_path
+
+    project, _, _, _ = _two_session_project(tmp_path, monkeypatch)
+    db = get_db_path(Config.load(project_path=project), hash_project_path(project))
+    newer = EXPECTED_SCHEMA_VERSION + 1
+    with get_connection(db) as writer:
+        with writer:
+            writer.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(newer),))
+        writer.execute("PRAGMA journal_mode=DELETE")
+    before = db.read_bytes()
+
+    for tool in (recall_memory, find_related_memory):
+        assert f"schema v{newer} is newer than this runtime supports" in tool(project, "database")
+    assert db.read_bytes() == before
 
 
 def test_query_functions_never_raise(tmp_path, monkeypatch) -> None:

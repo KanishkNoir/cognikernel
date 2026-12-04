@@ -44,6 +44,7 @@ _tok = None
 _W = None
 _labels: tuple[str, ...] | None = None
 _context_input: bool = False
+_artifacts: dict[str, str] = {}
 
 
 def _body_dir() -> Path:
@@ -58,7 +59,7 @@ def _body_dir() -> Path:
 
 
 def _load() -> bool:
-    global _loaded, _sess, _tok, _W, _labels, _context_input
+    global _loaded, _sess, _tok, _W, _labels, _context_input, _artifacts
     with _lock:
         if _loaded:
             return _sess is not None and _W is not None
@@ -72,6 +73,9 @@ def _load() -> bool:
             onnx_path, tok_path = bd / "body.onnx", bd / "tokenizer.json"
             if not (_HEAD_PATH.exists() and onnx_path.exists() and tok_path.exists()):
                 return False
+            from cognikernel.utils.model_artifacts import file_sha256, model_fingerprints
+
+            fingerprints = model_fingerprints(bd)
             data = np.load(_HEAD_PATH, allow_pickle=False)
             _labels = tuple(str(x) for x in data["labels"])
             _W = data["W"].astype("float32")
@@ -84,6 +88,11 @@ def _load() -> bool:
             # The shipped tokenizer serializes padding; disable it so encode_batch
             # produces the same unpadded inputs as the established scalar path.
             _tok.no_padding()
+            current = model_fingerprints(bd)
+            _artifacts = {name: digest for name, digest in fingerprints.items() if current.get(name) == digest}
+            head_digest = file_sha256(_HEAD_PATH)
+            if head_digest is not None:
+                _artifacts["head.npz"] = head_digest
             return True
         except Exception:
             _sess = None
@@ -93,6 +102,10 @@ def _load() -> bool:
 def is_available() -> bool:
     """True if the v2 head + ONNX body + tokenizer all load."""
     return _load()
+
+
+def loaded_fingerprints() -> dict[str, str]:
+    return dict(_artifacts)
 
 
 def expects_context() -> bool:

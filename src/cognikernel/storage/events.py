@@ -256,13 +256,6 @@ def update_weight(conn: sqlite3.Connection, event_id: int, weight: float) -> Non
     conn.commit()
 
 
-# NOTE: a legacy `apply_weight_decay` used to live here. It was exported but
-# never called in production, and — unlike the live decay paths
-# (delta.decay.apply_decay_pass / delta.merge._apply_decay_inner) — it archived
-# PROTECTED types (hard constraints, do-not-retry) too. Removed rather than
-# fixed: one decay implementation, one archive policy.
-
-
 def insert_extraction_failure(
     conn: sqlite3.Connection,
     project_id: str,

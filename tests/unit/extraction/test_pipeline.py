@@ -29,6 +29,60 @@ def meta() -> SessionMetadata:
     )
 
 
+_API_CONVENTION_TABLE = (
+    "| Convention | Decision |\n"
+    "|------------|----------|\n"
+    "| JSON field casing | `snake_case` |\n"
+    "| Prefix | `/api/v1/` |"
+)
+
+
+@pytest.mark.parametrize(
+    "mode,head_available,role,authority",
+    [
+        ("legacy", False, "Assistant", "assistant_decided"),
+        ("v2-broad", True, "Assistant", "assistant_decided"),
+        ("v2-broad", False, "User", "user_stated"),
+    ],
+)
+def test_api_prefix_from_a_convention_table(meta, monkeypatch, mode, head_available, role, authority):
+    from cognikernel.extraction import pipeline
+
+    class Head:
+        def is_available(self):
+            return head_available
+
+        def classify_scored_batch(self, texts):
+            return [("NOISE", 0.9)] * len(texts)
+
+    monkeypatch.delenv("COGNIKERNEL_EXTRACTOR", raising=False)
+    monkeypatch.setattr(pipeline, "_head_module", Head)
+    transcript = f"{role}:\n## Summary table\n\n{_API_CONVENTION_TABLE}"
+    events = extract_session(transcript, meta, extractor=mode)
+    prefix, = (event for event in events if event.payload.get("provenance") == "decision_table")
+
+    assert prefix.event_type == "CONSTRAINT_SOFT"
+    assert prefix.payload["description"] == "URL prefix: /api/v1/"
+    assert prefix.payload["subject"] == "/api/v1/"
+    assert prefix.payload["authority"] == authority
+    assert prefix.payload["source_role"] == role.lower()
+
+
+@pytest.mark.parametrize("body", [
+    "## Example conventions\n\n" + _API_CONVENTION_TABLE,
+    "```markdown\n" + _API_CONVENTION_TABLE + "\n```",
+    "```markdown\n\n" + _API_CONVENTION_TABLE,
+    _API_CONVENTION_TABLE.replace("| Decision |", "| Example |"),
+    _API_CONVENTION_TABLE.replace("`/api/v1/`", "`/api/v1/` or `/api/v2/`"),
+    _API_CONVENTION_TABLE.replace("`/api/v1/`", "`/api/v1/users`"),
+    _API_CONVENTION_TABLE + "\n| API prefix | /api/v2/ |",
+])
+def test_only_a_single_declared_api_prefix_is_captured(meta, monkeypatch, body):
+    monkeypatch.delenv("COGNIKERNEL_EXTRACTOR", raising=False)
+    events = extract_session(f"Assistant:\n{body}", meta, extractor="legacy")
+    assert all(event.payload.get("provenance") != "decision_table" for event in events)
+
+
 # ── extract_session ───────────────────────────────────────────────────────────
 
 class TestExtractSession:
@@ -68,6 +122,40 @@ class TestExtractSession:
         events = extract_session("Human: We decided to use SQLite.", meta, git_diff=diff)
         types = {e.event_type for e in events}
         assert "COMPONENT_STATUS" in types
+
+    @pytest.mark.parametrize("mode,fallback", [("legacy", False), ("v2", False), ("v2-broad", False),
+                                               ("v2-broad", True)])
+    def test_git_augmentation_applies_to_each_transcript_mode(self, meta, monkeypatch, mode, fallback):
+        from cognikernel.extraction import pipeline
+
+        class Head:
+            def is_available(self):
+                return True
+
+            def classify_scored_batch(self, texts):
+                return [None if fallback else ("APPROACH_ABANDONED", 0.95) for _ in texts]
+
+        monkeypatch.delenv("COGNIKERNEL_EXTRACTOR", raising=False)
+        monkeypatch.setattr(pipeline, "_head_module", Head)
+        transcript = "User: We abandoned the Redis approach after it repeatedly lost billing records."
+        diff = (
+            "D\tsrc/legacy/redis_client.py\n"
+            "R100\tsrc/services/archive.py\tsrc/services/invoice_archive.py\n"
+            "A\ttests/test_archive.py"
+        )
+        expected = {
+            "src/legacy/redis_client.py": "deleted",
+            "src/services/invoice_archive.py": "renamed",
+            "tests/test_archive.py": "added",
+        }
+
+        events = extract_session(transcript, meta, git_diff=diff, extractor=mode)
+        assert meta.extraction_policy["effective_mode"] == ("legacy" if fallback else mode)
+        assert {
+            e.payload["path"]: e.payload["change_type"]
+            for e in events if e.event_type == "COMPONENT_STATUS"
+        } == expected
+        assert any(e.event_type == "APPROACH_ABANDONED" and e.payload.get("git_corroborated") for e in events)
 
     def test_cross_reference_boosts_abandoned(self, meta: SessionMetadata) -> None:
         transcript = "Human: We abandoned the redis approach."

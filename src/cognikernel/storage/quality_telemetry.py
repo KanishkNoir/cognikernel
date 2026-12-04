@@ -1,8 +1,6 @@
 """Admission-gate rule counters.
 
-Feeds `cognikernel doctor` and the longitudinal impact claim: how often each
-defect rule fires in real use. Never raises — telemetry must not be able to
-break extraction, which is the thing it is measuring.
+Feeds `cognikernel doctor` with counts of defect rules that fire in real use.
 """
 from __future__ import annotations
 
@@ -18,11 +16,15 @@ def record_verdict(
     project_id: str,
     session_id: str,
     rule_id: str,
+    *,
+    commit: bool = True,
 ) -> None:
-    """Increment the counter for one rule firing. Best-effort."""
+    """Increment a rule counter. With commit=False, join the merge transaction."""
     if not rule_id:
         return
+    in_transaction = False
     try:
+        in_transaction = conn.in_transaction
         conn.execute(
             """
             INSERT INTO quality_telemetry
@@ -34,8 +36,13 @@ def record_verdict(
             """,
             (project_id, session_id, rule_id, int(time.time() * 1000)),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as exc:
+        if not commit and in_transaction and not conn.in_transaction:
+            # SQLite may roll back the entire transaction on a storage error.
+            # The caller must stop instead of continuing without its receipt.
+            raise
         _log.warning("quality telemetry write failed: %s", exc)
 
 

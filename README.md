@@ -446,6 +446,27 @@ name the exact command to fix it — always informational, never a `doctor
 for the install and prefix the commands with `uv run` (e.g. `uv run cognikernel
 init .`).
 
+### Local merge timings
+
+To collect merge timings for a project, add this to `.cognikernel/config.toml`.
+
+```toml
+merge_diagnostics = true
+```
+
+Inline merges and workers append one JSON record per merge to
+`logs/merge-timing-<pid>.jsonl` in the configured CogniKernel data directory.
+Each record is limited to a timestamp, an outcome, timings, and aggregate
+counts of prepared, reused, and unused cross-encoder pairs.
+
+- `lock_acquire_ms` measures `BEGIN IMMEDIATE`, including time waiting for SQLite.
+- `lock_hold_ms` measures the interval from acquiring the lock through commit or rollback.
+- `merge_ms` also includes preparation before the transaction.
+
+Both lock timings are `null` when the caller already holds a transaction.
+A failed acquisition records its duration and leaves `lock_hold_ms` as `null`.
+Pair counts cover successful inference prepared before the write lock.
+
 ---
 
 ## Project layout

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -8,16 +9,23 @@ import sqlite3
 import stat
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
 
 from cognikernel.config import Config
+from cognikernel.storage.migrations import (
+    needs_store_setup,
+    read_schema_version,
+    require_supported_schema,
+    run_migrations,
+)
 
 _log = logging.getLogger("cognikernel.storage")
 _WSL_DRIVE_RE = re.compile(r"^/(?:mnt|cygdrive)/([A-Za-z])(?:/(.*))?$")
 _WINDOWS_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:/(.*))?$")
 
 # Raw sqlite3.connect() must never be called outside this module.
-# All connections go through get_connection(), which enforces PRAGMAs.
+# Writers go through get_connection(), which enforces PRAGMAs.
 
 
 def hash_project_path(project_path: str | Path) -> str:
@@ -66,168 +74,279 @@ def project_paths_equivalent(left: str | Path, right: str | Path) -> bool:
     return normalized_project_path_key(left) == normalized_project_path_key(right)
 
 
-# Resolved git work-tree roots, keyed by the path asked about. resolve_project_id
-# sits on the capture hot path and is also called per MCP tool invocation, so the
-# ~10-20ms `git rev-parse` is paid once per path per process, not per call.
-_ROOT_CACHE: dict[str, str] = {}
-
-
 def project_root(project_path: str | Path) -> Path:
-    """The git work-tree root containing `project_path`, else the path itself.
-
-    Project identity is derived from this rather than from the raw cwd (#33).
-    The cwd is whatever directory the agent happened to be standing in when the
-    Stop hook fired, and an agent that runs `cd packages/toolbelt-core` mid-
-    session was otherwise silently starting a SECOND memory store for the same
-    project. Measured on one real session: 8 captures, 7 of which landed in a
-    store keyed to a subpackage, leaving the project's own store holding 22 of
-    284 transcript lines while every capture reported success.
-
-    Finds the root by walking up for a `.git` entry rather than shelling out to
-    `git rev-parse --show-toplevel`. The first version did shell out, and that
-    was a mistake on two counts: this sits on the capture hot path AND is
-    reached from every test that resolves a project, so it turned one filesystem
-    walk into a process spawn per distinct path. On a Windows CI runner, where
-    spawning is expensive, that took the test suite from ~100s to over 15
-    minutes without failing — a hang in every practical sense. A `.git` entry is
-    also the same thing git itself looks for, and matching a FILE as well as a
-    directory keeps worktrees and submodules working, where `.git` is a file
-    pointing elsewhere.
-
-    Falls back to the path itself, deliberately and quietly, whenever there is
-    no repo above it. That is the ordinary case for a project that simply is
-    not a repo, and it behaves exactly as before this change.
-    """
-    key = str(project_path)
-    cached = _ROOT_CACHE.get(key)
-    if cached is not None:
-        return Path(cached)
-
+    """Find the nearest Git worktree root, falling back to the resolved path."""
     try:
         start = Path(project_path).resolve()
-    except Exception:                       # unresolvable path — treat as-is
+    except (OSError, RuntimeError):
         start = Path(project_path)
+    return _git_root(start)
 
-    resolved = start
+
+def _git_root(start: Path) -> Path:
+    # Linked worktrees and submodules carry a .git file. Check the filesystem
+    # each time so a long-running worker sees newly created nested repositories.
     try:
         for candidate in (start, *start.parents):
             if (candidate / ".git").exists():
-                resolved = candidate
-                break
-    except Exception as exc:                # permissions, races, odd mounts
-        _log.debug("project_root.walk_failed: %s", exc, exc_info=True)
-
-    _ROOT_CACHE[key] = str(resolved)
-    return resolved
+                return candidate
+    except OSError:
+        _log.debug("project_root.walk_failed", exc_info=True)
+    return start
 
 
-def resolve_project_id(project_path: str | Path, config: Config) -> str:
-    """Resolve the project DB id, honoring explicit identities and path aliases.
+@dataclass(frozen=True)
+class ProjectResolution:
+    project_id: str
+    project_path: str
 
-    Compatibility rule: when the legacy path-hash DB exists, keep using it.
-    Otherwise, scan known project DBs for a meta.project_path that is equivalent
-    to the requested path (for example Windows `C:/...` vs WSL `/mnt/c/...`).
-    A configured `project_identity` is the opt-in escape hatch for genuinely
-    different checkout paths that should share one logical memory store.
+
+class AmbiguousProjectRegistration(ValueError):
+    """Multiple stores claim a path and there is no direct filename match."""
+
+
+def project_scope_paths(project_path: str | Path) -> tuple[str, ...]:
+    """Return the checkout path and its ancestors through the nearest Git root.
+
+    Translate drive aliases before walking so a rollout from a mounted view
+    of the same checkout sees the same Git boundaries.
     """
+    raw = str(project_path).replace("\\", "/")
+    mount = _WSL_DRIVE_RE.fullmatch(raw.rstrip("/"))
+    drive = _WINDOWS_DRIVE_RE.fullmatch(raw.rstrip("/"))
+    if os.name == "nt" and mount:
+        local = Path(f"{mount[1]}:/{mount[2] or ''}")
+    elif os.name != "nt" and drive:
+        roots = (Path("/mnt") / drive[1].lower(), Path("/cygdrive") / drive[1].lower())
+        for root in roots:
+            if root.is_dir():
+                local = root / (drive[2] or "")
+                break
+        else:
+            return (str(project_path),)  # No local tree to check for Git boundaries.
+    else:
+        local = Path(project_path)
+
+    local = local.expanduser().resolve()
+    git_root = _git_root(local)
+    if git_root == local or git_root not in local.parents:
+        return (str(local),)
+    return tuple(str(path) for path in (local, *local.parents) if path.is_relative_to(git_root))
+
+
+def resolve_project_id(
+    project_path: str | Path, config: Config, *, read_only: bool = False,
+) -> str:
+    """Return the selected database ID for existing callers."""
+    return resolve_project(project_path, config, read_only=read_only).project_id
+
+
+def resolve_project(
+    project_path: str | Path, config: Config, *, read_only: bool = False,
+) -> ProjectResolution:
+    """Select a store and the path it owns in one decision."""
+    paths = project_scope_paths(project_path)
     if config.project_identity:
-        return hash_project_identity(config.project_identity)
+        return ProjectResolution(hash_project_identity(config.project_identity), paths[0])
 
-    # Anchor to the repo root FIRST (#33), but only ever to a root store that
-    # ALREADY EXISTS — see the note on the return below for why this never
-    # creates one. Checking the raw path first would perpetuate the split:
-    # once a subdirectory store exists, every later capture from that
-    # directory would keep finding it and keep writing there.
-    root_id = hash_project_path(project_root(project_path))
-    if (config.projects_dir / f"{root_id}.db").exists():
-        return root_id
+    # A registered subproject takes priority within its checkout. Older
+    # unregistered subdirectory stores still defer to the established Git root.
+    for candidate in paths:
+        for project_id in _path_hashes(candidate):
+            db_file = config.projects_dir / f"{project_id}.db"
+            if not db_file.is_file():
+                continue
+            if candidate == paths[-1]:
+                return ProjectResolution(project_id, candidate)
+            try:
+                registration = _read_registration(db_file)
+            except (OSError, sqlite3.Error):
+                continue
+            if (
+                registration is not None and registration.usable
+                and project_paths_equivalent(candidate, registration.path)
+            ):
+                return ProjectResolution(project_id, candidate)
 
-    # Back-compat, and the reason the root check above is not simply
-    # unconditional: a store already keyed to this exact path keeps being used.
-    # Someone whose only store IS a subdirectory store must not appear to lose
-    # their memory the day they upgrade — it keeps working, it just stops being
-    # the destination for NEW projects.
+    # Keep reaching any store whose filename was derived from the original path,
+    # even if old init versions recorded the wrong path in its metadata.
     legacy_id = hash_project_path(project_path)
-    if (config.projects_dir / f"{legacy_id}.db").exists():
-        return legacy_id
+    if (config.projects_dir / f"{legacy_id}.db").is_file():
+        return ProjectResolution(legacy_id, paths[0])
 
-    equivalent = _find_equivalent_project_id(project_path, config)
-    # A brand-new store is created at the PATH, not at the git root.
-    #
-    # Anchoring only ever REDIRECTS into a root store that already exists; it
-    # never creates one. `--show-toplevel` walks up as far as it takes, so a
-    # user whose ~/code or dotfiles directory is itself a repo would otherwise
-    # have every unrelated project beneath it collapse into a single store —
-    # the mirror image of #33, and worse: #33 split one project's memory,
-    # this would MERGE two projects' decisions into one. An existing store at
-    # the root is the evidence that the root is a real project someone
-    # actually works in; without it, this cannot tell a monorepo subpackage
-    # from an unrelated project that happens to sit inside a repo, and the
-    # safe reading is that they are separate.
-    return equivalent or legacy_id
+    matches = _matching_registrations(paths, config, update_cache=not read_only)
+    for candidate in paths:
+        usable = [item for item in matches[normalized_project_path_key(candidate)] if item.usable]
+        if len(usable) == 1:
+            return ProjectResolution(usable[0].project_id, candidate)
+        if len(usable) > 1:
+            ids = ", ".join(item.project_id for item in usable)
+            raise AmbiguousProjectRegistration(f"Multiple project stores register {candidate}: {ids}")
+
+    # A Git root is only a redirect into an established store. New projects
+    # keep the hash of the requested path.
+    return ProjectResolution(_path_hashes(paths[0])[0], paths[0])
 
 
-def get_db_path(config: Config, project_id: str) -> Path:
-    """Resolve the database file path for a project, creating parent dirs as needed."""
-    config.projects_dir.mkdir(parents=True, exist_ok=True)
-    return config.projects_dir / f"{project_id}.db"
+def project_registration_issues(project_path: str | Path, config: Config) -> list[str]:
+    """Read relevant registrations for doctor without changing files or the index."""
+    paths = project_scope_paths(project_path)
+    matches = _matching_registrations(paths, config, update_cache=False, use_cache=False)
+    identity_id = hash_project_identity(config.project_identity) if config.project_identity else None
+    issues = []
+    for candidate in paths:
+        registrations = [
+            item for item in matches[normalized_project_path_key(candidate)]
+            if item.kind != "identity" and item.project_id != identity_id
+        ]
+        invalid = [item.project_id for item in registrations if not item.usable]
+        if invalid:
+            issues.append(
+                f"Legacy metadata registers {candidate} under mismatched store IDs "
+                f"({', '.join(invalid)}). Look up those stores by their original project paths."
+            )
+        usable = [item.project_id for item in registrations if item.usable]
+        if len(usable) > 1:
+            issues.append(f"Multiple project stores register {candidate} ({', '.join(usable)}).")
+    return issues
 
 
-def _find_equivalent_project_id(project_path: str | Path, config: Config) -> str | None:
-    """Scan known project DBs for an equivalent recorded project_path.
-
-    Speed: this sits on the session_capture hook fast path whenever the
-    legacy-DB short-circuit misses (every capture of a NEW project), and
-    opening each store costs ~25ms — over the hook budget on machines with
-    many projects. A sidecar JSON index (path key per DB, validated by
-    mtime+size) lets the scan open each DB once per machine instead of once
-    per call. The index is advisory: corruption or staleness just causes a
-    re-read of the affected DB; failures never affect resolution.
-    """
+def get_db_path(config: Config, project_id: str, *, create_parent: bool = True) -> Path:
+    """Resolve a project store path and optionally create its parent directory."""
     projects_dir = config.projects_dir
-    if not projects_dir.exists():
-        return None
-    import json as _json
-    index_path = projects_dir / "_path_keys.json"
-    try:
-        index = _json.loads(index_path.read_text(encoding="utf-8"))
-        if not isinstance(index, dict):
-            index = {}
-    except Exception:
-        index = {}
+    if create_parent:
+        projects_dir.mkdir(parents=True, exist_ok=True)
+    return projects_dir / f"{project_id}.db"
 
-    wanted = normalized_project_path_key(project_path)
-    dirty = False
-    result: str | None = None
-    for db_file in sorted(projects_dir.glob("*.db")):
+
+def _path_hashes(path: str) -> tuple[str, ...]:
+    """Represent the native filename hash and known drive views of the same path."""
+    variants = [path]
+    raw = path.replace("\\", "/").rstrip("/")
+    drive = _WINDOWS_DRIVE_RE.fullmatch(raw) or _WSL_DRIVE_RE.fullmatch(raw)
+    if drive:
+        letter, tail = drive[1], drive[2] or ""
+        variants.extend((
+            str(PureWindowsPath(f"{letter.upper()}:/{tail}")),
+            f"/mnt/{letter.lower()}/{tail}".rstrip("/"),
+            f"/cygdrive/{letter.lower()}/{tail}".rstrip("/"),
+        ))
+    return tuple(dict.fromkeys(hashlib.sha256(item.encode()).hexdigest()[:16] for item in variants))
+
+
+@dataclass(frozen=True)
+class _ProjectRegistration:
+    project_id: str
+    path: str
+    kind: str
+
+    @property
+    def usable(self) -> bool:
+        if self.kind == "identity":
+            return False
+        # Legacy init could write a parent path into a subdirectory's DB. A
+        # generated ID must agree with its registration before it can alias.
+        # Keep explicitly named legacy stores supported by the old resolver.
+        return (
+            self.kind == "path"
+            or re.fullmatch(r"[0-9a-f]{16}", self.project_id) is None
+            or self.project_id in _path_hashes(self.path)
+        )
+
+
+def _read_registration(db_file: Path) -> _ProjectRegistration | None:
+    with get_readonly_connection(db_file, timeout=1.0) as conn:
+        values = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN ('project_path', 'project_registration')"
+        ))
+    registered_path = values.get("project_path")
+    kind = values.get("project_registration")
+    if isinstance(registered_path, str) and registered_path:
+        return _ProjectRegistration(db_file.stem, registered_path, kind if isinstance(kind, str) else "")
+    return None
+
+
+def _matching_registrations(
+    paths: tuple[str, ...], config: Config, *, update_cache: bool, use_cache: bool = True,
+) -> dict[str, list[_ProjectRegistration]]:
+    """Find registered aliases without opening every store on each call."""
+    matches: dict[str, list[_ProjectRegistration]] = {normalized_project_path_key(path): [] for path in paths}
+    index_path = config.projects_dir / "_path_keys.json"
+    index = {}
+    if use_cache:
         try:
-            st = db_file.stat()
-            cached = index.get(db_file.name)
-            if cached and cached.get("mtime") == st.st_mtime_ns and cached.get("size") == st.st_size:
-                key = cached.get("key")
-            else:
-                conn = sqlite3.connect(str(db_file), timeout=1.0)
-                try:
-                    row = conn.execute(
-                        "SELECT value FROM meta WHERE key='project_path'"
-                    ).fetchone()
-                finally:
-                    conn.close()
-                key = normalized_project_path_key(row[0]) if row and row[0] else None
-                index[db_file.name] = {"mtime": st.st_mtime_ns, "size": st.st_size, "key": key}
-                dirty = True
-            if key is not None and key == wanted:
-                result = db_file.stem
-                break
-        except Exception:
+            cached_index = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(cached_index, dict):
+                index = cached_index
+        except (OSError, ValueError):
+            pass
+
+    dirty = False
+    for db_file in sorted(config.projects_dir.glob("*.db")):
+        try:
+            db_stat = db_file.stat()
+            fingerprint = [db_stat.st_ino, db_stat.st_mtime_ns, db_stat.st_size]
+            wal = db_file.with_name(db_file.name + "-wal")
+            try:
+                wal_stat = wal.stat()
+                fingerprint.extend((wal_stat.st_ino, wal_stat.st_mtime_ns, wal_stat.st_size))
+            except FileNotFoundError:
+                pass
+        except OSError:
             continue
 
-    if dirty:
+        cached = index.get(db_file.name)
+        if not isinstance(cached, dict) or cached.get("fingerprint") != fingerprint:
+            try:
+                found = _read_registration(db_file)
+            except (OSError, sqlite3.Error):
+                _log.debug("project_registration.unreadable: %s", db_file)
+                continue
+            cached = {
+                "fingerprint": fingerprint,
+                "path": found.path if found else "",
+                "kind": found.kind if found else "",
+            }
+            index[db_file.name] = cached
+            dirty = True
+        registered_path = cached.get("path")
+        if isinstance(registered_path, str) and registered_path:
+            key = normalized_project_path_key(registered_path)
+            if key in matches:
+                matches[key].append(_ProjectRegistration(db_file.stem, registered_path, cached.get("kind", "")))
+
+    if dirty and update_cache:
         try:
-            index_path.write_text(_json.dumps(index), encoding="utf-8")
-        except Exception:
-            pass  # advisory cache — never fail resolution over it
-    return result
+            index_path.write_text(json.dumps(index), encoding="utf-8")
+        except OSError:
+            pass  # advisory cache
+    return matches
+
+
+@contextmanager
+def get_readonly_connection(
+    db_path: Path, *, timeout: float = 30.0,
+) -> Generator[sqlite3.Connection, None, None]:
+    """Open an existing store without changing its journal mode or schema."""
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def get_query_connection(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
+    """Use a read-only connection for an initialized store and prepare older stores on demand."""
+    with get_readonly_connection(db_path) as reader:
+        if not needs_store_setup(reader):
+            yield reader
+            return
+
+    with get_connection(db_path) as writer:
+        run_migrations(writer)
+        yield writer
 
 
 @contextmanager
@@ -237,10 +356,17 @@ def get_connection(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
     Use as a context manager; connection is closed on exit.
     V1 opens/closes per call. Upgrade to a pool if profiling shows contention.
     """
+    # Check using SQLite's read-only mode so a rejected open cannot checkpoint
+    # the newer store's WAL or change its journal mode.
+    if db_path.exists():
+        with get_readonly_connection(db_path) as reader:
+            require_supported_schema(read_schema_version(reader))
+
     _warn_if_wal_large(db_path)
     conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        require_supported_schema(read_schema_version(conn))
         _apply_pragmas(conn)
         _set_db_permissions(db_path)
         yield conn

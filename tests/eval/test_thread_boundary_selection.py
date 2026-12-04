@@ -271,11 +271,7 @@ class TestThreadBoundarySlate:
 
 
 class TestGradedProbeAnswers:
-    """The three thread probes with a recorded gold answer in the benchmark
-    scoring files. Two still fail, for reasons outside thread ranking — they
-    are recorded here as strict xfails so they cannot be fixed by accident
-    without someone noticing, and cannot be forgotten either.
-    """
+    """Benchmark probe answers checked against the frozen ranking slate."""
 
     def test_toolbelt_s2_selects_the_research_agent_thread(self) -> None:
         """tb_scores_CK.json S2-P1. Gold: 'build a research agent on top of
@@ -286,9 +282,8 @@ class TestGradedProbeAnswers:
         strict=True,
         reason="tb_scores_CK.json S3-P1 gold is the T2 thread opened at S2-P8 "
                "(a durable toolbelt-worker package scheduling registered tools). "
-               "No session-2 event mentions worker, scheduling or jobs at all: "
-               "the thread was never captured. This is an extraction gap — "
-               "selection cannot return what was never stored.",
+               "The frozen event slate omits that handoff. The raw-capture "
+               "extraction path is verified separately from this ranking replay.",
     )
     def test_toolbelt_s3_selects_the_worker_thread(self) -> None:
         selected = _slates()[("Toolbelt", 3)]["selected"].lower()

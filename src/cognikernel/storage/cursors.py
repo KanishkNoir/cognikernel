@@ -41,6 +41,8 @@ def get_cursor(
     conn: sqlite3.Connection,
     project_id: str,
     session_id: str,
+    *,
+    source_type: str | None = None,
 ) -> IngestCursor | None:
     row = conn.execute(
         "SELECT * FROM ingest_cursors WHERE project_id=? AND session_id=?",
@@ -49,13 +51,26 @@ def get_cursor(
     if row is None:
         return None
     keys = row.keys()
+    evidence_id = row["last_evidence_id"] if "last_evidence_id" in keys else None
+    if source_type is not None:
+        # Older byte-based deduplication could leave a cursor pointing to
+        # another session or source. A full capture starts a fresh chain.
+        tail = conn.execute(
+            """
+            SELECT 1 FROM raw_evidence
+            WHERE id=? AND project_id=? AND session_id=? AND source_type=?
+            """,
+            (evidence_id, project_id, session_id, source_type),
+        ).fetchone()
+        if tail is None:
+            return None
     return IngestCursor(
         project_id=row["project_id"],
         session_id=row["session_id"],
         last_line_count=row["last_line_count"],
         anchor_sha256=row["anchor_sha256"],
         updated_at=row["updated_at"],
-        last_evidence_id=row["last_evidence_id"] if "last_evidence_id" in keys else None,
+        last_evidence_id=evidence_id,
     )
 
 
@@ -101,9 +116,7 @@ def slice_storage_delta(
       Content = new lines only (no overlap window — that is extraction-only).
       Concatenating root + all deltas reconstructs the full JSONL.
     - (b"", False, False): NO new lines since the cursor. Callers must skip
-      store+enqueue entirely — re-storing the full content here would collide
-      with the previous store's content_sha256 (INSERT OR IGNORE burns an
-      autoincrement id and returns a job that may already be terminal).
+      store+enqueue entirely to avoid returning a job that may already be terminal.
 
     The anchor check logic mirrors slice_jsonl_for_extraction; they share the
     same compaction detection so both consistently use delta or fall back together.
@@ -132,6 +145,8 @@ def slice_storage_delta(
 def slice_jsonl_for_extraction(
     jsonl_text: str,
     cursor: IngestCursor | None,
+    *,
+    captured_delta: str | None = None,
 ) -> tuple[str, int, str]:
     """Return the JSONL slice to extract, the new line count, and the new anchor SHA256.
 
@@ -139,26 +154,27 @@ def slice_jsonl_for_extraction(
     full JSONL content (fail-open full re-extraction). Otherwise returns only the overlap
     window + new lines after the high-water mark.
 
+    When `captured_delta` is supplied, `jsonl_text` is the reconstructed chain and
+    the stored tail defines the boundary, independent of the current cursor.
+
     Returns: (jsonl_slice, new_line_count, new_anchor_sha256)
     """
     lines = [ln for ln in jsonl_text.splitlines() if ln.strip()]
     new_line_count = len(lines)
     new_anchor = compute_anchor(lines, new_line_count)
 
-    if cursor is None or cursor.last_line_count == 0:
+    if captured_delta is not None:
+        delta_line_count = sum(1 for line in captured_delta.splitlines() if line.strip())
+        previous_line_count = new_line_count - delta_line_count
+    elif cursor is None or cursor.last_line_count == 0:
         return jsonl_text, new_line_count, new_anchor
-
-    if new_line_count < cursor.last_line_count:
-        # File shrank — compaction rewrote the transcript. Full re-extraction.
+    elif new_line_count < cursor.last_line_count:
         return jsonl_text, new_line_count, new_anchor
-
-    # Verify anchor: check that the lines just before the cursor haven't changed.
-    expected_anchor = compute_anchor(lines, cursor.last_line_count)
-    if expected_anchor != cursor.anchor_sha256:
-        # Compaction or unexpected rewrite. Full re-extraction.
+    elif compute_anchor(lines, cursor.last_line_count) != cursor.anchor_sha256:
         return jsonl_text, new_line_count, new_anchor
+    else:
+        previous_line_count = cursor.last_line_count
 
-    # Delta mode: extract overlap window + new lines.
-    start = max(0, cursor.last_line_count - OVERLAP_LINES)
+    start = max(0, previous_line_count - OVERLAP_LINES)
     delta_lines = lines[start:]
     return "\n".join(delta_lines), new_line_count, new_anchor

@@ -97,7 +97,7 @@ class TestQueueRecoveryPolling:
         assert not _queue_needs_processing(conn, "different-project")
 
     @pytest.mark.parametrize("state", ["claimed", "running"])
-    def test_stale_live_claimant_triggers_poll_for_worker_recovery(
+    def test_live_claimant_is_not_recoverable_based_on_age(
         self, state: str, monkeypatch
     ) -> None:
         from cognikernel.integration.mcp_server import _queue_needs_processing
@@ -117,7 +117,7 @@ class TestQueueRecoveryPolling:
             (state, stale_at, stale_at, job_id),
         )
 
-        assert _queue_needs_processing(conn, "project-a", now_ms=now)
+        assert not _queue_needs_processing(conn, "project-a", now_ms=now)
 
     def test_live_fresh_claim_and_non_timeout_dead_letter_do_not_trigger_poll(
         self, monkeypatch

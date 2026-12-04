@@ -72,6 +72,7 @@ def cascade_component_status(
             f"{dep_path} needs_review cascade from {target_path}",
         )
 
+        in_transaction = conn.in_transaction
         try:
             cursor = conn.execute(
                 """
@@ -90,7 +91,9 @@ def cascade_component_status(
                 ),
             )
             cascade_id = cursor.lastrowid
-        except Exception:
+        except sqlite3.IntegrityError:
+            if in_transaction and not conn.in_transaction:
+                raise
             conn.execute(
                 """
                 UPDATE events

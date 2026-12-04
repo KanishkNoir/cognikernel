@@ -5,7 +5,7 @@ answer `initialize` and `tools/list` the way Claude Code talks to it. mcp 2.0
 removed `mcp.server.fastmcp`, and because uv.lock pinned mcp 1.x every other job
 stayed green while a fresh `pip install` got a server that exited at startup.
 
-Run from an empty directory; exits non-zero with the server's stderr on failure.
+Runs in a temporary project and exits non-zero with the server's stderr on failure.
 """
 from __future__ import annotations
 
@@ -18,20 +18,33 @@ import tempfile
 import threading
 import time
 from importlib.metadata import version
+from pathlib import Path
 
 EXPECTED_TOOLS = {"recall", "find_related", "skeleton", "get_session_state"}
 TIMEOUT_S = 120
 
 
 def main() -> int:
-    env = dict(os.environ, COGNIKERNEL_DIR=tempfile.mkdtemp(prefix="ck-mcp-check-"),
-               COGNIKERNEL_DISABLE_AUTO_WARM="1")
-    subprocess.run([sys.executable, "-m", "cognikernel", "init", os.getcwd()],
-                   env=env, check=True, capture_output=True)
+    with tempfile.TemporaryDirectory(prefix="ck-mcp-check-") as temporary:
+        root = Path(temporary)
+        project = root / "project"
+        project.mkdir()
+        env = dict(os.environ, COGNIKERNEL_DIR=str(root / "store"),
+                   COGNIKERNEL_DISABLE_AUTO_WARM="1", CODEX_HOME=str(root / "codex"))
+        subprocess.run([sys.executable, "-m", "cognikernel", "init", str(project)],
+                       cwd=project, env=env, check=True)
+        with subprocess.Popen(
+            [sys.executable, "-m", "cognikernel", "mcp-serve"], cwd=project, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+        ) as proc:
+            try:
+                return _check_server(proc)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
-    proc = subprocess.Popen([sys.executable, "-m", "cognikernel", "mcp-serve"], env=env,
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True)
+
+def _check_server(proc: subprocess.Popen[str]) -> int:
     lines: queue.Queue = queue.Queue()
     threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
 
@@ -53,7 +66,8 @@ def main() -> int:
         return None
 
     def fail(reason: str) -> int:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         stderr = proc.stderr.read()
         print(f"MCP server check FAILED (mcp {version('mcp')}): {reason}\n--- server stderr ---\n{stderr[-3000:]}")
         return 1
@@ -74,7 +88,6 @@ def main() -> int:
     if missing := EXPECTED_TOOLS - tools:
         return fail(f"tools/list is missing {sorted(missing)} (got {sorted(tools)})")
 
-    proc.kill()
     print(f"MCP server OK with mcp {version('mcp')}: {sorted(tools)}")
     return 0
 

@@ -14,15 +14,22 @@ raises: a missing dir, an unreadable file, or a malformed rollout degrades to
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import time
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path, PureWindowsPath
+from typing import Any, TextIO
 
 from cognikernel.config import Config
-from cognikernel.storage.connection import project_paths_equivalent, resolve_project_id
+from cognikernel.extraction.jsonl_converter import iter_jsonl_objects
+from cognikernel.storage.connection import (
+    ProjectResolution,
+    project_paths_equivalent,
+    project_scope_paths,
+    resolve_project,
+)
 
 _log = logging.getLogger("cognikernel.codex_sync")
 
@@ -43,19 +50,22 @@ def codex_sessions_root(config: Config | None = None) -> Path:
     return home / "sessions"
 
 
-def _read_session_meta(text: str) -> dict[str, Any] | None:
+def _header_lines(stream: TextIO) -> Iterator[str]:
+    remaining = _HEADER_PREFIX_CHARS
+    for _ in range(5):
+        line = stream.readline(remaining)
+        if not line:
+            break
+        remaining -= len(line)
+        yield line
+
+
+def _read_session_meta(stream: TextIO) -> dict[str, Any] | None:
     """Return the session_meta payload (cwd, id, ...) from the first lines, or None.
 
     The header is normally line 1; scan a small prefix to be tolerant of ordering.
     """
-    for raw_line in text.splitlines()[:5]:
-        raw_line = raw_line.strip()
-        if not raw_line:
-            continue
-        try:
-            obj = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
+    for obj in iter_jsonl_objects(_header_lines(stream)):
         if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
             return obj["payload"]
     return None
@@ -75,7 +85,7 @@ def sync_codex_rollouts(
     """
     stats: dict[str, Any] = {"scanned": 0, "matched": 0, "captured": 0, "jobs": 0, "enabled": True}
     try:
-        config = config or Config.load(project_path=project_path)
+        config = config or Config.load(project_path=project_scope_paths(project_path)[0])
         if not config.codex_sync_enabled:
             stats["enabled"] = False
             return stats
@@ -86,7 +96,8 @@ def sync_codex_rollouts(
 
         window_days = scan_window_days if scan_window_days is not None else config.codex_scan_window_days
         cutoff = time.time() - window_days * 86400 if window_days and window_days > 0 else 0.0
-        target_id = resolve_project_id(project_path, config)
+        target = resolve_project(project_path, config)
+        matches_by_cwd: dict[str, bool] = {}
 
         # Imported lazily: session_capture lives in the integration layer alongside
         # us, but keeping the import local avoids a heavy import at module load.
@@ -100,23 +111,27 @@ def sync_codex_rollouts(
                 # Header check on a bounded prefix; the full (possibly large)
                 # rollout is read only once the cwd actually matches.
                 with open(rollout, encoding="utf-8", errors="replace") as f:
-                    head = f.read(_HEADER_PREFIX_CHARS)
-                meta = _read_session_meta(head)
+                    meta = _read_session_meta(f)
                 if not meta:
                     continue
                 cwd = meta.get("cwd")
-                if not cwd or not _cwd_matches_project(cwd, project_path, config, target_id):
+                if not isinstance(cwd, str) or not (cwd.startswith("/") or PureWindowsPath(cwd).is_absolute()):
+                    continue
+                if cwd not in matches_by_cwd:
+                    matches_by_cwd[cwd] = _cwd_matches_project(cwd, project_path, config, target)
+                if not matches_by_cwd[cwd]:
                     continue
                 stats["matched"] += 1
                 text = rollout.read_text(encoding="utf-8", errors="replace")
                 session_id = str(meta.get("id") or rollout.stem)
                 result = session_capture(
-                    project_path,
+                    target.project_path,
                     session_id=session_id,
                     raw_jsonl=text,
                     config=config,
                     evidence_source_type="codex_rollout",
                     evidence_source_path=str(rollout),
+                    resolved_project=target,
                 )
                 if result.get("job_id") is not None:
                     stats["captured"] += 1
@@ -126,7 +141,7 @@ def sync_codex_rollouts(
                 continue
 
         if spawn_worker and stats["jobs"] > 0:
-            _spawn_worker(project_path)
+            _spawn_worker(project_scope_paths(project_path)[0])
 
         _log.info("codex_sync.done", extra=stats)
         return stats
@@ -155,17 +170,38 @@ def _cwd_matches_project(
     cwd: str,
     project_path: str | Path,
     config: Config,
-    target_id: str,
+    target: ProjectResolution,
 ) -> bool:
     if project_paths_equivalent(cwd, project_path):
         return True
-    if config.project_identity:
-        try:
-            cwd_config = Config.load(project_path=cwd)
+
+    paths = project_scope_paths(cwd)
+    if not config.project_identity and not any(
+        project_paths_equivalent(path, target.project_path) for path in paths
+    ):
+        return False
+
+    # Use the target's store directory as the default lookup. A candidate
+    # checkout can provide its own settings up to its nearest store or Git root.
+    lookup_config = replace(config, project_identity=None) if config.project_identity else config
+    candidate = resolve_project(cwd, lookup_config, read_only=True)
+    registered = (lookup_config.projects_dir / f"{candidate.project_id}.db").is_file()
+    for owner in paths:
+        owner_path = Path(owner)
+        if owner_path.is_absolute() and (owner_path / ".cognikernel" / "config.toml").is_file():
+            cwd_config = Config.load(project_path=owner_path)
             return (
-                cwd_config.project_identity == config.project_identity
-                and resolve_project_id(cwd, cwd_config) == target_id
+                project_paths_equivalent(cwd_config.projects_dir, config.projects_dir)
+                and resolve_project(cwd, cwd_config, read_only=True).project_id == target.project_id
             )
-        except Exception:
-            return False
-    return False
+        if registered and owner == candidate.project_path:
+            break
+
+    if config.project_identity:
+        # A global explicit identity applies even when the checkout has no config.
+        global_config = Config.load()
+        return (
+            project_paths_equivalent(global_config.projects_dir, config.projects_dir)
+            and global_config.project_identity == config.project_identity
+        )
+    return candidate.project_id == target.project_id
