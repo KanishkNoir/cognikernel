@@ -352,6 +352,10 @@ the audit. Current memory qualifies verification with its recorded revision
 and omits positive verification labels if the revision is unknown or the
 worktree has changed. Host records can identify a commit. They do not certify
 the exact working-tree contents a worker observed during execution.
+A recorded worker command that may change Git HEAD causes CogniKernel to
+withhold that mixed-scope transcript. Previously captured evidence stays
+available. Changes hidden inside arbitrary scripts or external actions cannot
+be inferred from the transcript alone.
 
 ---
 

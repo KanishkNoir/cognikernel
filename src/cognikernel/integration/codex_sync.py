@@ -129,6 +129,8 @@ def _actors(meta: dict[str, Any], config: Config) -> tuple[str, str | None] | No
 
 def _worker_changes_revision(payload: dict[str, Any]) -> bool:
     """The session header cannot identify the revision after a Git mutation."""
+    from cognikernel.integration.swarm import _codex_command, git_revision_change
+
     if payload.get("type") == "function_call" and payload.get("name") == "exec_command":
         arguments = payload.get("arguments")
         if isinstance(arguments, str):
@@ -138,11 +140,13 @@ def _worker_changes_revision(payload: dict[str, Any]) -> bool:
                 return False
         command = arguments.get("cmd") if isinstance(arguments, dict) else None
     elif payload.get("type") == "custom_tool_call" and payload.get("name") == "exec":
+        # Decode the literal Desktop invocation first so quoted paths are
+        # recognized. For other orchestration, inspect the recorded input too.
+        if git_revision_change(_codex_command(payload, None)):
+            return True
         command = payload.get("input")
     else:
         return False
-    from cognikernel.integration.swarm import git_revision_change
-
     return git_revision_change(command)
 
 

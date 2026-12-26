@@ -155,19 +155,19 @@ def test_late_old_branch_cannot_hide_current_dissent_and_dirty_files_qualify_che
     assert "[checked" not in recall_memory(str(project), "test_redis", config=cfg)
 
 
-@pytest.mark.parametrize("desktop", [False, True])
+@pytest.mark.parametrize("desktop", [False, True, "quoted-path"])
 def test_revision_changing_worker_cannot_attribute_later_checks_to_header(host, desktop):
     project, cfg, _ = host
     answer = item("message", role="assistant", content=CLAIM)
     path = rollout(host, "switching", answer, sha="abc")
     initial, = drain(host)
     assert initial["verification"]["status"] == "unknown"
+    git_command = 'git -C "C:/Project With Spaces" switch different' if desktop == "quoted-path" else "git switch different"
     command = (item("custom_tool_call", call_id="switch", name="exec",
-                    input='text(await tools.exec_command({cmd:"git switch different"}))')
+                    input="text(await tools.exec_command({cmd:" + json.dumps(git_command) + "}))")
                if desktop else call("switch", "git -C . checkout different"))
     with path.open("a", encoding="utf-8") as f:
-        f.write(jsonl(command, result("switch"), call("passed"), result("passed"),
-                      call("back", "git switch original"), answer))
+        f.write(jsonl(command, result("switch"), call("passed"), result("passed"), answer))
     after, = drain(host)
     assert after["verification"] == initial["verification"]
     assert sync_codex_rollouts(project, cfg)["captured"] == 0
