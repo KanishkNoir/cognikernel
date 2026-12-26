@@ -3,23 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CogniKernel — memory infrastructure for coding agents</title>
-  <meta name="description" content="CogniKernel is an event-sourced memory layer for Claude Code and Codex. It captures decisions, constraints and abandoned approaches with small local encoders, and injects the right context into the next session. No extra LLM, no API keys, nothing leaves your machine.">
+  <title>CogniKernel — Project memory for Claude Code and Codex</title>
+  <meta name="description" content="Pick up where you left off with Claude Code or Codex. CogniKernel keeps project decisions, rules and evidence in local memory, and previews evidence auditing for agent swarms.">
   <meta name="theme-color" content="#081020" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f6f4ee" media="(prefers-color-scheme: light)">
   <link rel="canonical" href="https://kanishknoir.github.io/cognikernel/">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 
   <meta property="og:type" content="website">
-  <meta property="og:title" content="CogniKernel — memory for coding agents">
-  <meta property="og:description" content="An event-sourced memory layer for Claude Code and Codex. Local, deterministic, no extra LLM.">
+  <meta property="og:title" content="CogniKernel — Pick up where you left off">
+  <meta property="og:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked in the swarm audit preview.">
   <meta property="og:url" content="https://kanishknoir.github.io/cognikernel/">
   <meta property="og:image" content="https://kanishknoir.github.io/cognikernel/assets/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="CogniKernel — memory for coding agents">
-  <meta name="twitter:description" content="An event-sourced memory layer for Claude Code and Codex. Local, deterministic, no extra LLM.">
+  <meta name="twitter:title" content="CogniKernel — Pick up where you left off">
+  <meta name="twitter:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked in the swarm audit preview.">
   <meta name="twitter:image" content="https://kanishknoir.github.io/cognikernel/assets/og.png">
 
   <script>
@@ -38,7 +38,7 @@
     "name": "CogniKernel",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
-    "softwareVersion": "0.1.3",
+    "softwareVersion": "0.2.0",
     "description": "Persistent, structured project memory for Claude Code and Codex.",
     "url": "https://kanishknoir.github.io/cognikernel/",
     "downloadUrl": "https://pypi.org/project/cognikernel/",
@@ -74,18 +74,19 @@
 </svg>
 
 <div class="notice" role="note">
-  <b>Updates are paused</b> · <a href="https://pypi.org/project/cognikernel/0.1.3/">v0.1.3</a> is the current release and stays current until work resumes
+  <b>v0.2.0 is available</b> · More reliable capture, recovery and memory inspection. <a href="#release">See what's new</a> · <a href="https://pypi.org/project/cognikernel/0.2.0/">PyPI release</a>
 </div>
 
 <header class="nav" id="nav">
   <div class="shell nav-in">
     <a class="brand" href="#top" aria-label="CogniKernel home">
-      <svg aria-hidden="true"><use href="#i-kernel"/></svg>CogniKernel <span class="ver" id="ver">v0.1.3</span>
+      <svg aria-hidden="true"><use href="#i-kernel"/></svg>CogniKernel <span class="ver" id="ver">v0.2.0</span>
     </a>
     <nav class="nav-links" id="nav-links" aria-label="Sections">
-      <a href="#features">Features</a>
-      <a href="#architecture">Architecture</a>
-      <a href="#memory-model">Memory Model</a>
+      <a href="#demo">Demo</a>
+      <a href="#codex">Cross-platform</a>
+      <a href="#swarm-audit">Swarm audit</a>
+      <a href="#features">How it works</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#docs">Docs</a>
     </nav>
@@ -113,12 +114,12 @@
   <div class="halo"></div>
   <div class="shell hero-grid">
     <div class="hero-copy reveal">
-      <div class="kick"><span class="dot"></span><span class="eyebrow">Open-source memory infrastructure</span></div>
-      <h1>Memory for coding agents.<span class="dim">Context for every decision.</span></h1>
-      <p class="lede">CogniKernel is an event-sourced memory layer for Claude Code and Codex. It captures <b>decisions, constraints, abandoned approaches and architectural knowledge</b>, then injects the right context back into every coding session. Small encoders do the work on your CPU: no extra LLM, no API keys, nothing leaves your machine.</p>
+      <div class="kick"><span class="dot"></span><span class="eyebrow">Open-source project memory for coding agents</span></div>
+      <h1>Pick up where you left off.<span class="dim">See what your agents checked.</span></h1>
+      <p class="lede">Close your laptop halfway through a PR. Tomorrow, open a fresh session in Claude Code or Codex and retrieve the <b>decisions, rules and approaches you already tried</b>. Preview how CogniKernel also traces swarm reports back to their evidence.</p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="#get-started">Get Started <svg><use href="#i-arrow"/></svg></a>
-        <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel"><svg><use href="#i-github"/></svg>View on GitHub</a>
+        <a class="btn btn-ghost" href="#demo">Watch the demo <span aria-hidden="true">▶</span></a>
       </div>
       <div class="install">
         <span class="pr">$</span><code>pip install "cognikernel[embedding]"</code>
@@ -131,20 +132,19 @@
       </dl>
     </div>
 
-    <div class="hero-viz reveal">
-      <div class="orbital">
-        <svg id="orbit-svg" viewBox="0 0 560 560" role="group" aria-label="Orbital map of an illustrative project's memory. The kernel sits at the centre; hard constraints orbit closest, decisions in the middle, abandoned approaches on the outer ring. Gold marks memories recalled for the current prompt."></svg>
-        <div class="panel readout" id="readout" aria-live="polite"></div>
+    <figure class="hero-viz product-demo reveal" id="demo">
+      <div class="panel demo-shell">
+        <div class="demo-label"><span class="eyebrow">Product walkthrough</span><span>1:12</span></div>
+        <video controls playsinline preload="metadata" poster="assets/cognikernel-demo-poster.png" aria-label="CogniKernel demo showing a fresh coding session, a Claude-to-Codex handoff and a swarm audit">
+          <source src="assets/cognikernel-demo.mp4" type="video/mp4">
+          <a href="assets/cognikernel-demo.mp4">Watch the CogniKernel walkthrough</a>
+        </video>
+        <figcaption class="demo-caption">
+          <span>Actual Claude session and Codex MCP data. The agent swarm section previews development-build functionality.</span>
+          <a class="linkbtn" href="assets/cognikernel-demo.mp4" download>Download video</a>
+        </figcaption>
       </div>
-      <div class="key" aria-label="Key">
-        <span><svg class="glyph"><use href="#g-hard"/></svg>Hard constraint</span>
-        <span><svg class="glyph"><use href="#g-dec"/></svg>Decision</span>
-        <span><svg class="glyph"><use href="#g-soft"/></svg>Soft constraint</span>
-        <span><svg class="glyph g-dead"><use href="#g-dead"/></svg>Abandoned</span>
-        <span><svg class="glyph g-gold"><use href="#g-gold"/></svg>Recalled</span>
-      </div>
-      <p class="fig" style="text-align:center">Fig. 1 — An illustrative project; gold marks recall for the current prompt</p>
-    </div>
+    </figure>
   </div>
 </div>
 
@@ -152,9 +152,9 @@
 <section id="problem" class="alt">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 01 — <b>The problem</b></span>
-      <h2>Every session starts from zero.</h2>
-      <p class="lede">A model's weights are frozen, so its only memory is the context window. When a session ends, everything it learned about your project goes with it. Step through three sessions on the same question.</p>
+      <span class="eyebrow"><b>The problem</b></span>
+      <h2>Same PR. Fresh chat.</h2>
+      <p class="lede">Your changes are still in the repo, but the reasoning behind them may be in a previous conversation. Each fresh session can make the assistant re-read the same files and rediscover what you already decided. Step through three illustrative sessions.</p>
     </div>
 
     <div class="stepper reveal">
@@ -180,9 +180,116 @@
 
     <div class="costs reveal">
       <div><span class="eyebrow">Within a session</span><h3 style="margin-top:12px">Context rot</h3><p>A long session's window fills with stale tool output and superseded instructions until quality degrades.</p></div>
-      <div><span class="eyebrow">Between sessions</span><h3 style="margin-top:12px">Cold starts</h3><p>The moment a session ends, its understanding is gone. The next one pays the "getting up to speed" cost again.</p></div>
+      <div><span class="eyebrow">Between sessions</span><h3 style="margin-top:12px">Cold starts</h3><p>A fresh session can spend time getting up to speed on decisions that are already settled.</p></div>
       <div><span class="eyebrow">Across weeks</span><h3 style="margin-top:12px">Repeated mistakes</h3><p>The approach abandoned on Tuesday returns on Thursday, because nothing recorded why it failed.</p></div>
     </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ CROSS-PLATFORM ═══════════════════════════════ -->
+<section id="codex">
+  <div class="shell">
+    <div class="sec-head reveal">
+      <span class="eyebrow"><b>Cross-platform</b></span>
+      <h2>Claude yesterday. Codex today.</h2>
+      <p class="lede">One local store per project keeps the decisions and rules available across coding sessions. Claude Code receives a session block at startup. Codex can retrieve the same memory through the configured MCP server.</p>
+    </div>
+    <div class="xp">
+      <div class="viz reveal">
+        <svg class="xp-svg" id="xp-svg" viewBox="0 0 640 400" role="img" aria-label="Claude Code and Codex orbit the same kernel. Claude Code connects through four hooks; Codex through MCP and codex-sync."></svg>
+        <p class="fig" style="text-align:center">Fig. 6 — Shared kernel, two orbits</p>
+      </div>
+      <div class="lists">
+        <div class="panel xp-card reveal">
+          <h3>Claude Code</h3>
+          <ul>
+            <li><span class="m">●</span><span>Session block at start</span></li>
+            <li><span class="m">●</span><span>Per-prompt recall (CK-1)</span></li>
+            <li><span class="m">●</span><span>PreToolUse guardrails</span></li>
+            <li><span class="m">●</span><span>Capture on <code>Stop</code></span></li>
+          </ul>
+        </div>
+        <div class="panel xp-card reveal">
+          <h3>Codex</h3>
+          <ul>
+            <li><span class="m">●</span><span><code>get_session_state</code> and <code>recall</code> over MCP</span></li>
+            <li><span class="m">●</span><span>Pull capture with <code>codex-sync</code></span></li>
+            <li><span class="m">●</span><span>Drained automatically at Claude's session start</span></li>
+            <li><span class="m no">○</span><span>No per-prompt or per-tool hooks</span></li>
+          </ul>
+        </div>
+        <p class="note" style="margin:0">Use the same project root and configured store. Codex needs permission to start the MCP server. <code>cognikernel init .</code> provisions both integrations and preserves existing settings.</p>
+      </div>
+    </div>
+    <div class="handoff-example panel reveal">
+      <div class="handoff-intro">
+        <span class="eyebrow gold">Recorded handoff</span>
+        <h3>Same migration PR. Two hosts.</h3>
+        <p>A Claude Code session ended on the migration review. A fresh Codex thread on the same commit then called <code>get_session_state</code> on CogniKernel's local MCP server.</p>
+        <a href="#demo">See the handoff in the video <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="handoff-memory" aria-label="Excerpt of the returned project memory">
+        <div class="memory-header"><span class="eyebrow">Codex · recorded MCP response</span><span>Source: Claude</span></div>
+        <dl>
+          <div><dt>Rule</dt><dd>Never discard existing evidence during a database upgrade.</dd></div>
+          <div><dt>Test plan</dt><dd>We decided to use an empty database for the initial migration smoke test.</dd></div>
+          <div><dt>Ruled out</dt><dd>We abandoned rebuilding the database because it erased the data we need to check.</dd></div>
+        </dl>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ SWARM AUDIT ═══════════════════════════════ -->
+<section id="swarm-audit" class="alt">
+  <div class="shell">
+    <div class="sec-head reveal">
+      <div class="section-status"><span class="eyebrow">Swarm audit</span><span class="preview-tag">v0.3.0 development preview · schema 28</span></div>
+      <h2>Four reports. What actually got checked?</h2>
+      <p class="lede">You ask several agents to review the same change. If their reports agree, you still need to know what each agent did. CogniKernel's swarm audit traces reports to their sources and records the checks it can observe.</p>
+    </div>
+    <div class="panel audit-card reveal">
+      <div class="audit-header"><span class="eyebrow">CogniKernel why · migration PR</span><span>Recorded review</span></div>
+      <div class="audit-scroll" tabindex="0" role="region" aria-label="Recorded four-agent audit">
+        <table class="audit-table">
+          <thead><tr><th scope="col">Agent</th><th scope="col">Work performed</th><th scope="col">Evidence origin</th><th scope="col">Result</th></tr></thead>
+          <tbody>
+            <tr class="shared-note"><th scope="row">Agent A</th><td>Read the note saying the upgrade test passed.</td><td><code>brief.txt</code></td><td><span class="audit-result">Repeat</span></td></tr>
+            <tr class="shared-note"><th scope="row">Agent B</th><td>Read the same note.</td><td><code>brief.txt</code></td><td><span class="audit-result">Same origin</span></td></tr>
+            <tr><th scope="row">Agent C</th><td>Upgraded a database containing existing data.</td><td><code>pytest · upgrade</code></td><td><span class="audit-result checked">Test passed</span></td></tr>
+            <tr><th scope="row">Agent D</th><td>Installed the schema from an empty database.</td><td><code>pytest · fresh install</code></td><td><span class="audit-result checked">Test passed</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="audit-totals">
+        <div><strong>2</strong><span>reports from one shared note</span></div>
+        <div><strong>2</strong><span>separate tests run</span></div>
+      </div>
+    </div>
+    <p class="note reveal">Recorded worker commands were replayed into a disposable development store. The two tests cover different claims. The preview also surfaces incomplete handoffs, conflicting proposals and results scoped to a recorded Git revision.</p>
+    <a class="linkbtn" href="#demo">Watch the recorded swarm audit in the demo <span aria-hidden="true">↗</span></a>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ RELEASE ═══════════════════════════════ -->
+<section id="release">
+  <div class="shell">
+    <div class="sec-head reveal">
+      <div class="section-status"><span class="eyebrow">Latest published release</span><span class="release-tag">v0.2.0 · schema 27</span></div>
+      <h2>Memory you can inspect and recover.</h2>
+      <p class="lede">v0.2.0 strengthens the project-memory foundation that the next phase of agent auditing builds on.</p>
+    </div>
+    <div class="release-grid">
+      <article class="panel lift release-card reveal"><h3>Recover interrupted work</h3><p>Evidence IDs and merge receipts survive retries. Resuming a capture avoids reapplying an earlier merge or session decay.</p></article>
+      <article class="panel lift release-card reveal"><h3>Track changes of mind</h3><p>Decision reversals are evaluated separately from repeated claims. <code>why</code> can show the extraction and supersession policy behind an event.</p></article>
+      <article class="panel lift release-card reveal"><h3>Inspect the store</h3><p>Recall and diagnostic commands use read-only inspection on initialized stores. The release CI exercises migration recovery and cross-harness behavior.</p></article>
+    </div>
+    <div class="release-links reveal">
+      <a class="btn btn-primary" href="https://pypi.org/project/cognikernel/0.2.0/">Install v0.2.0</a>
+      <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#020">Release notes</a>
+      <a class="linkbtn" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#schema-27-upgrade-and-rollback">Schema 27 upgrade and rollback</a>
+    </div>
+    <p class="note">Before upgrading an existing shared store, stop older writers and back up the database. Follow the version-specific upgrade notes.</p>
   </div>
 </section>
 
@@ -190,7 +297,7 @@
 <section id="features">
   <div class="shell feat-grid">
     <div class="side sec-head reveal">
-      <span class="eyebrow">Section 02 — <b>Capabilities</b></span>
+      <span class="eyebrow"><b>Capabilities</b></span>
       <h2>Five operations, one kernel.</h2>
       <p class="lede">Each is a primitive of the memory system. They compose the way system calls compose: small, orthogonal, observable. Each card names where it lives in the code.</p>
     </div>
@@ -247,7 +354,7 @@
           <text x="60" y="98" text-anchor="middle" fill="var(--ink-3)" style="font:500 9px var(--font-mono);letter-spacing:.12em">×2</text>
         </svg>
         <div class="t"><span class="n">04</span><h3>Consolidate</h3></div>
-        <p>Merge duplicate knowledge. Each claim has a decision key, and the latest wins. A fine-tuned cross-encoder catches paraphrased reversals. Superseded claims are marked, never deleted.</p>
+        <p>Merge equivalent claims and track changes in decisions. An optional fine-tuned cross-encoder scores paraphrased reversals. Superseded claims keep their history.</p>
         <div class="src"><code>delta/supersede.py</code> · <code>supersession_xenc</code></div>
       </article>
 
@@ -273,7 +380,7 @@
   <div class="starfield" style="opacity:.5"></div>
   <div class="shell" style="position:relative">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 03 — <b>Architecture</b></span>
+      <span class="eyebrow"><b>Architecture</b></span>
       <h2>One loop around one kernel.</h2>
       <p class="lede">Observe, extract, consolidate, store, retrieve, assemble, inject. One side of the orbit captures, the other recalls, and the event-sourced store sits at the centre. Select a stage, or let it cycle.</p>
     </div>
@@ -329,7 +436,7 @@
 <section id="memory-model">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 04 — <b>Memory model</b></span>
+      <span class="eyebrow"><b>Memory model</b></span>
       <h2>How a decision becomes durable knowledge.</h2>
       <p class="lede">Deterministic and inspectable at every stage. Memory is typed, not loose text, and nothing is stored that can't be traced back to the session it came from.</p>
     </div>
@@ -337,17 +444,37 @@
     <ol class="chain reveal" id="chain">
       <li><svg viewBox="0 0 72 72" data-i="0" aria-hidden="true"></svg><div class="t"><span>I</span><h3>Decision</h3></div><p>A choice is made in a session, with its reason: "use Redis, the counts must be shared across workers."</p></li>
       <li><svg viewBox="0 0 72 72" data-i="1" aria-hidden="true"></svg><div class="t"><span>II</span><h3>Event</h3></div><p>At session end, <code>salience_v2</code> types the sentence and it's appended as a typed event, with evidence and provenance.</p></li>
-      <li><svg viewBox="0 0 72 72" data-i="2" aria-hidden="true"></svg><div class="t"><span>III</span><h3>Consolidation</h3></div><p>Same decision key, latest wins. Restatements merge into one record (×N). Superseded claims are marked, never deleted.</p></li>
+      <li><svg viewBox="0 0 72 72" data-i="2" aria-hidden="true"></svg><div class="t"><span>III</span><h3>Consolidation</h3></div><p>Equivalent restatements merge into one record (×N). Reversed decisions may supersede earlier ones, keeping the history.</p></li>
       <li><svg viewBox="0 0 72 72" data-i="3" aria-hidden="true"></svg><div class="t"><span>IV</span><h3>Kernel</h3></div><p>One SQLite store per project, shared by Claude Code and Codex. The single source of truth about what the project knows.</p></li>
       <li><svg viewBox="0 0 72 72" data-i="4" aria-hidden="true"></svg><div class="t"><span>V</span><h3>Retrieval</h3></div><p>Ranked by authority, fitted to the token budget and injected into the next session, closing the loop.</p></li>
     </ol>
     <p class="fig reveal">Fig. 4 — Event-sourced memory pipeline</p>
 
     <div class="types">
-      <div class="panel lift reveal"><span class="tg"><svg class="glyph"><use href="#g-dec"/></svg>Decision</span><p>A choice that was made. A later restatement with the same key supersedes it.</p><div class="ex">"use Redis for the rate limiter"</div></div>
+      <div class="panel lift reveal"><span class="tg"><svg class="glyph"><use href="#g-dec"/></svg>Decision</span><p>A choice that was made. Equivalent restatements merge and later changes can supersede it.</p><div class="ex">"use Redis for the rate limiter"</div></div>
       <div class="panel lift reveal"><span class="tg"><svg class="glyph"><use href="#g-hard"/></svg>Constraint · hard</span><p>A rule that must not be broken. Ranked ahead of everything else when the block is fitted to its budget.</p><div class="ex">"never log webhook payloads in full"</div></div>
       <div class="panel lift reveal"><span class="tg"><svg class="glyph"><use href="#g-soft"/></svg>Constraint · soft</span><p>A preference or convention, graded by how strongly it was stated.</p><div class="ex">"prefer dataclasses over dicts"</div></div>
       <div class="panel lift reveal"><span class="tg"><svg class="glyph g-dead"><use href="#g-dead"/></svg>Abandoned</span><p>A dead end, kept in the graveyard with the reason it failed, so it isn't tried again.</p><div class="ex">"in-process cache → counts drift"</div></div>
+    </div>
+    <div class="orbit-guide reveal">
+      <div class="orbit-copy">
+        <span class="eyebrow">Explore the memory model</span>
+        <h3>Each memory has a type and a history.</h3>
+        <p>Choose a node in the diagram to inspect an illustrative memory. Gold marks entries recalled for the current prompt.</p>
+      </div>
+      <div class="orbit-map">
+        <div class="orbital">
+          <svg id="orbit-svg" viewBox="0 0 560 560" role="group" aria-label="Illustrative project memory. Gold marks recalled memories. Select a node to inspect it."></svg>
+          <div class="panel readout" id="readout" aria-live="polite"></div>
+        </div>
+        <div class="key" aria-label="Key">
+          <span><svg class="glyph"><use href="#g-hard"/></svg>Hard constraint</span>
+          <span><svg class="glyph"><use href="#g-dec"/></svg>Decision</span>
+          <span><svg class="glyph"><use href="#g-soft"/></svg>Soft constraint</span>
+          <span><svg class="glyph g-dead"><use href="#g-dead"/></svg>Abandoned</span>
+          <span><svg class="glyph g-gold"><use href="#g-gold"/></svg>Recalled</span>
+        </div>
+      </div>
     </div>
   </div>
 </section>
@@ -356,7 +483,7 @@
 <section id="evolution" class="alt">
   <div class="shell evo">
     <div class="side reveal">
-      <span class="eyebrow">Section 05 — <b>Project evolution</b></span>
+      <span class="eyebrow"><b>Project evolution</b></span>
       <h2 style="margin-top:20px">Time is an orbit, not a line.</h2>
       <p class="lede" style="margin-top:24px">Each ring is a session. Select one to see what memory believed at that point, the way <code>cognikernel show --as-of</code> does. One key, <code>ratelimit.backend</code>, changes its mind once and is never confused about it again.</p>
       <div class="sessions" id="sessions"></div>
@@ -373,7 +500,7 @@
 <section id="block">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 06 — <b>The injected block</b></span>
+      <span class="eyebrow"><b>The injected block</b></span>
       <h2>What the agent sees at session start.</h2>
       <p class="lede">A compact, budgeted Markdown block. Hard constraints are ranked ahead of everything else, and the order is deterministic so the prompt cache keeps hitting. Hover a note to find its section.</p>
     </div>
@@ -412,7 +539,7 @@
 <section id="models" class="alt">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 07 — <b>The fine-tuned models</b></span>
+      <span class="eyebrow"><b>The fine-tuned models</b></span>
       <h2>Classification, not generation.</h2>
       <p class="lede">Most memory tools send your transcript to another LLM and ask it to "summarize what mattered." CogniKernel treats extraction as classification, so two small encoders run on your CPU in milliseconds.</p>
     </div>
@@ -486,21 +613,21 @@
 <section id="benchmarks">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 08 — <b>Benchmarks</b></span>
+      <span class="eyebrow"><b>Benchmarks</b></span>
       <h2>Measured, including where it loses.</h2>
       <p class="lede">A three-arm comparison: CogniKernel, Claude Code's native auto-memory, and no memory, with real agent sessions on four multi-session projects. Same prompts, same order, same model.</p>
     </div>
 
     <div class="caveat reveal">
       <span class="eyebrow">Read this first</span>
-      <div><b>Internal, directional, single-evaluator.</b> Four projects, one agent model, one run per arm, no confidence intervals. Built to resist self-flattery, but not an independent study. Full method in <a href="https://github.com/KanishkNoir/cognikernel/blob/main/docs/benchmark.md"><code>docs/benchmark.md</code></a>.</div>
+      <div><b>Earlier internal benchmark, directional and single-evaluator.</b> Four projects, one agent model, one run per arm, no confidence intervals. These figures do not measure the schema-28 swarm audit. Full method in <a href="https://github.com/KanishkNoir/cognikernel/blob/main/docs/benchmark.md"><code>docs/benchmark.md</code></a>.</div>
     </div>
 
     <div class="stats reveal">
       <div class="stat"><div class="v is-gold">4<small>of 4</small></div><div class="l">projects needed fewer orientation reads than with native auto-memory.</div><span class="eyebrow">§3 · passive effects</span></div>
       <div class="stat"><div class="v is-gold">0.90</div><div class="l">recall score when Codex read a store that Claude Code built. Flat memory scores 0: Codex can't read it.</div><span class="eyebrow">§1 · 13.5 of 15 probes</span></div>
       <div class="stat"><div class="v is-gold">100%<small>vs 33%</small></div><div class="l">of abandoned approaches recalled on Relay. Auto-memory re-proposed dead ends the project had ruled out.</div><span class="eyebrow">§2 · graveyard probes</span></div>
-      <div class="stat"><div class="v" id="stat-ver">0.1.3</div><div class="l">the current release on PyPI. Apache-2.0, tested in CI on Linux and Windows.</div><span class="eyebrow" id="stat-stars">Open source</span></div>
+      <div class="stat"><div class="v" id="stat-ver">0.2.0</div><div class="l">the current release on PyPI. Apache-2.0, tested in CI on Linux and Windows.</div><span class="eyebrow" id="stat-stars">Open source</span></div>
     </div>
 
     <div class="charts">
@@ -536,7 +663,7 @@
 <section id="internals" class="alt">
   <div class="shell duo">
     <div class="reveal">
-      <span class="eyebrow">Section 09 — <b>Retrieval</b></span>
+      <span class="eyebrow"><b>Retrieval</b></span>
       <h2>Lexical first, dense as a signal.</h2>
       <p class="lede">Never pure vector search. Exact terms matter in code, so BM25 leads and embeddings vote.</p>
       <div class="rows">
@@ -547,9 +674,9 @@
       </div>
     </div>
     <div class="reveal">
-      <span class="eyebrow">Section 10 — <b>Reliability</b></span>
+      <span class="eyebrow"><b>Reliability</b></span>
       <h2>Degrades legibly, never silently.</h2>
-      <p class="lede">A memory layer that fails quietly is worse than none. Every failure path is tested and visible.</p>
+      <p class="lede">The memory layer exposes health, recovery and migration diagnostics, with failure-injection checks in CI.</p>
       <div class="rows">
         <div><span class="i">01</span><div><b>Atomic migrations</b><span>Each numbered migration applies its body and version bump in one transaction. Safe to crash mid-script.</span></div></div>
         <div><span class="i">02</span><div><b>Idempotent replay</b><span>A re-run worker job can't double-count evidence or drift decay.</span></div></div>
@@ -561,49 +688,11 @@
   </div>
 </section>
 
-<!-- ═══════════════════════════════ CROSS-PLATFORM ═══════════════════════════════ -->
-<section id="codex">
-  <div class="shell">
-    <div class="sec-head reveal">
-      <span class="eyebrow">Section 11 — <b>Cross-platform</b></span>
-      <h2>Two agents, one kernel.</h2>
-      <p class="lede">The store is keyed on the project, not the tool. A decision made in Codex reaches the next Claude Code session's block, and the other way round.</p>
-    </div>
-    <div class="xp">
-      <div class="viz reveal">
-        <svg class="xp-svg" id="xp-svg" viewBox="0 0 640 400" role="img" aria-label="Claude Code and Codex orbit the same kernel. Claude Code connects through four hooks; Codex through MCP and codex-sync."></svg>
-        <p class="fig" style="text-align:center">Fig. 6 — Shared kernel, two orbits</p>
-      </div>
-      <div class="lists">
-        <div class="panel xp-card reveal">
-          <h3>Claude Code</h3>
-          <ul>
-            <li><span class="m">●</span><span>Session block at start</span></li>
-            <li><span class="m">●</span><span>Per-prompt recall (CK-1)</span></li>
-            <li><span class="m">●</span><span>PreToolUse guardrails</span></li>
-            <li><span class="m">●</span><span>Capture on <code>Stop</code></span></li>
-          </ul>
-        </div>
-        <div class="panel xp-card reveal">
-          <h3>Codex</h3>
-          <ul>
-            <li><span class="m">●</span><span>Block and <code>recall</code> over MCP</span></li>
-            <li><span class="m">●</span><span>Pull capture with <code>codex-sync</code></span></li>
-            <li><span class="m">●</span><span>Drained automatically at Claude's session start</span></li>
-            <li><span class="m no">○</span><span>No per-prompt or per-tool hooks</span></li>
-          </ul>
-        </div>
-        <p class="note" style="margin:0">Paths are alias-aware: <code>C:\repo</code> and <code>/mnt/c/repo</code> resolve to the same store. <code>init</code> writes <code>.mcp.json</code>, <code>.codex/config.toml</code> and <code>AGENTS.md</code> without clobbering what's there.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
 <!-- ═══════════════════════════════ GET STARTED ═══════════════════════════════ -->
 <section id="get-started" class="alt">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 12 — <b>Get started</b></span>
+      <span class="eyebrow"><b>Get started</b></span>
       <h2>One install. Then it remembers.</h2>
       <p class="lede">Python 3.11 or newer. Run the setup once per project, from its root. No service to provision, no vendor between you and your project's history.</p>
     </div>
@@ -647,7 +736,7 @@
           <div class="bar"><i></i><i></i><i></i><span>cognikernel doctor .</span></div>
 <pre><span class="dim">-- subsystem health -----------------------------------------</span>
   <span class="ok">[OK]</span> config           : global + project config parse clean
-  <span class="ok">[OK]</span> schema           : v22 (current)
+  <span class="ok">[OK]</span> schema           : v27 (v0.2.0)
   <span class="ok">[OK]</span> fts5             : available (lexical retrieval active)
   <span class="ok">[OK]</span> embedding        : model loaded
   <span class="ok">[OK]</span> salience_head    : installed, loads from ~/.cognikernel/models/salience_v2
@@ -658,7 +747,7 @@
 
 status     : <span class="ok">OK</span></pre>
         </div>
-        <p class="note">Line formats match <code>doctor</code>; the counts are illustrative. Skipped <code>install-heads</code>? Those lines say <code>not installed</code> and name the command. That's informational, never a <code>--strict</code> failure.</p>
+        <p class="note">Illustrative v0.2.0 health output. <code>doctor</code> reports the detected schema and subsystem status. Optional encoder installation is reported separately.</p>
         <div class="panel done"><b>That's it.</b> Start a Claude Code session in the project. Decisions are captured when it ends and injected as a compact block the next time you start.</div>
       </div>
     </div>
@@ -669,7 +758,7 @@ status     : <span class="ok">OK</span></pre>
 <section id="docs">
   <div class="shell">
     <div class="sec-head reveal">
-      <span class="eyebrow">Section 13 — <b>Reference</b></span>
+      <span class="eyebrow"><b>Reference</b></span>
       <h2>CLI and MCP tools.</h2>
       <p class="lede">The block arrives on its own. These are for looking inside, asking why, or targeting recall yourself.</p>
     </div>
@@ -686,13 +775,13 @@ status     : <span class="ok">OK</span></pre>
 
     <div class="faq-wrap">
       <div class="sec-head reveal">
-        <span class="eyebrow">Section 14 — <b>Questions</b></span>
+        <span class="eyebrow"><b>Questions</b></span>
         <h2>Answered plainly.</h2>
       </div>
       <div class="faq reveal">
         <details>
-          <summary><span>Does any of my code or conversation leave my machine?</span></summary>
-          <div class="a"><p>No project code or conversation is uploaded. Extraction, consolidation, storage, retrieval and model inference run locally against a SQLite database. With the recommended <code>[embedding]</code> extra, CogniKernel may download the local embedding model during initialization, and <code>install-heads</code> can download the fine-tuned weights; both paths fail open to lexical operation when unavailable.</p></div>
+          <summary><span>Where is the project memory processed?</span></summary>
+          <div class="a"><p>CogniKernel extracts, consolidates, stores and retrieves memory locally using SQLite and optional local encoders. Installation may download model weights. When retrieved memory enters an agent's context, it follows that agent's normal provider and privacy settings.</p></div>
         </details>
         <details>
           <summary><span>Is this another LLM summarizing my transcripts?</span></summary>
@@ -719,8 +808,8 @@ status     : <span class="ok">OK</span></pre>
           <div class="a"><p><code>cognikernel show</code> prints the store. <code>cognikernel why &lt;#id or words&gt;</code> explains where a claim came from, why it ranks where it does, and what it replaced. <code>show --as-of &lt;date|commit&gt;</code> shows what memory believed at that point. <code>cognikernel reset</code> clears it.</p></div>
         </details>
         <details>
-          <summary><span>What does "updates are paused" mean for me?</span></summary>
-          <div class="a"><p>Development is on hold until further notice. v0.1.3 is the current release and stays current. It's stable, tested in CI and Apache-2.0 licensed, so you can use it, fork it or build on it.</p></div>
+          <summary><span>Which version contains swarm auditing?</span></summary>
+          <div class="a"><p>v0.2.0 is the published release with schema 27 and project-memory provenance. The swarm audit shown in the <a href="#demo">demo</a> was recorded on the v0.3.0 schema-28 development candidate. Follow its version-specific upgrade steps before changing a shared store.</p></div>
         </details>
       </div>
     </div>
@@ -738,8 +827,8 @@ status     : <span class="ok">OK</span></pre>
       <circle cx="70" cy="70" r="9" fill="var(--gold)"/>
       <circle cx="116" cy="70" r="4" fill="var(--blue)"/><circle cx="37.5" cy="37.5" r="4" fill="var(--blue)"/><circle cx="70" cy="136" r="3.5" fill="var(--gold)"/>
     </svg>
-    <h2>Stop paying for the same context twice.</h2>
-    <p class="lede">Install it once, keep working the way you already do, and let the next session start where this one left off.</p>
+    <h2>Start tomorrow where you stopped today.</h2>
+    <p class="lede">Give your project local memory. Keep your decisions available across Claude Code and Codex, and explore the swarm audit preview.</p>
     <div class="hero-cta">
       <a class="btn btn-primary" href="#get-started">Get Started <svg><use href="#i-arrow"/></svg></a>
       <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel"><svg><use href="#i-github"/></svg>View on GitHub</a>
