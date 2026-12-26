@@ -11,9 +11,6 @@ AUDIT INVARIANT (from session.py §6.5(c) + I3 spec):
 """
 from __future__ import annotations
 
-import hashlib
-import sqlite3
-
 import pytest
 
 from cognikernel.storage.cursors import (
@@ -22,14 +19,6 @@ from cognikernel.storage.cursors import (
     slice_storage_delta,
 )
 from cognikernel.storage.evidence import load_full_transcript, store_evidence
-from cognikernel.storage.migrations import run_migrations
-
-
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    run_migrations(conn)
-    return conn
 
 
 def _make_jsonl(n: int) -> str:
@@ -37,47 +26,16 @@ def _make_jsonl(n: int) -> str:
 
 
 class TestChainReconstruction:
-    def test_root_only_roundtrips(self):
-        conn = _db()
-        content = _make_jsonl(20).encode("utf-8")
-        eid = store_evidence(conn, "p", "s", "transcript", content)
-        assert load_full_transcript(conn, eid) == content
+    def test_each_chain_prefix_roundtrips(self, conn):
+        lines = _make_jsonl(60).splitlines(keepends=True)
+        tail = None
+        for start in (0, 20, 40):
+            chunk = "".join(lines[start : start + 20]).encode("utf-8")
+            tail = store_evidence(conn, "p", "s", "transcript", chunk, prev_evidence_id=tail)
+            assert load_full_transcript(conn, tail) == _make_jsonl(start + 20).encode("utf-8")
 
-    def test_two_chunk_chain_reconstructs_full(self):
-        conn = _db()
-        full = _make_jsonl(40)
-        lines = [ln for ln in full.splitlines() if ln.strip()]
-
-        # Simulate two firings: root (0..20) then delta (20..40).
-        root_bytes = ("\n".join(lines[:20]) + "\n").encode("utf-8")
-        delta_bytes = ("\n".join(lines[20:]) + "\n").encode("utf-8")
-
-        root_id = store_evidence(conn, "p", "s", "transcript", root_bytes)
-        delta_id = store_evidence(conn, "p", "s", "transcript", delta_bytes,
-                                  prev_evidence_id=root_id)
-
-        reconstructed = load_full_transcript(conn, delta_id)
-        expected = full.encode("utf-8")
-        assert reconstructed == expected
-
-    def test_three_chunk_chain_reconstructs_full(self):
-        conn = _db()
-        full = _make_jsonl(60)
-        lines = [ln for ln in full.splitlines() if ln.strip()]
-
-        chunk0 = ("\n".join(lines[:20]) + "\n").encode("utf-8")
-        chunk1 = ("\n".join(lines[20:40]) + "\n").encode("utf-8")
-        chunk2 = ("\n".join(lines[40:]) + "\n").encode("utf-8")
-
-        e0 = store_evidence(conn, "p", "s", "transcript", chunk0)
-        e1 = store_evidence(conn, "p", "s", "transcript", chunk1, prev_evidence_id=e0)
-        e2 = store_evidence(conn, "p", "s", "transcript", chunk2, prev_evidence_id=e1)
-
-        assert load_full_transcript(conn, e2) == full.encode("utf-8")
-
-    def test_root_load_equals_chain_load(self):
+    def test_root_load_equals_chain_load(self, conn):
         """A single full-content store must produce the same bytes as a two-chunk chain."""
-        conn = _db()
         full = _make_jsonl(30)
         lines = [ln for ln in full.splitlines() if ln.strip()]
 
@@ -93,26 +51,47 @@ class TestChainReconstruction:
 
         assert load_full_transcript(conn, e_full) == load_full_transcript(conn, e_delta)
 
-    def test_cycle_detection_raises(self):
+    def test_cycle_detection_raises(self, conn):
         """A malformed chain with a cycle must raise ValueError."""
-        conn = _db()
-        # Manually insert a self-referencing row to simulate corruption.
-        conn.execute(
-            "INSERT INTO raw_evidence (project_id, session_id, source_type, source_path, "
-            "captured_at, content_sha256, content_encoding, content_blob, "
-            "original_size_bytes, stored_size_bytes, metadata, prev_evidence_id) "
-            "VALUES ('p','s','transcript','',0,'deadbeef','zlib',x'789c6300000000ff',1,1,'{}',99999)"
-        )
-        bad_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        bad_id = store_evidence(conn, "p", "s", "transcript", b"cycle")
         conn.execute("UPDATE raw_evidence SET prev_evidence_id=? WHERE id=?", (bad_id, bad_id))
         conn.commit()
         with pytest.raises(ValueError, match="Cycle"):
             load_full_transcript(conn, bad_id)
 
-    def test_broken_chain_raises(self):
-        conn = _db()
+    def test_broken_chain_raises(self, conn):
         with pytest.raises(ValueError, match="not found"):
             load_full_transcript(conn, 9999)
+
+    @pytest.mark.parametrize("change", ["project", "actor", "source", "parent", "revision", "checkout"])
+    def test_replay_rejects_delta_from_different_owner(self, conn, change):
+        keys = {"project": "p", "actor": "worker", "source": "jsonl_transcript"}
+        scope = {"swarm_parent": "lead", "swarm_cwd": "/checkout", "head_sha": "abc"}
+        first = store_evidence(conn, *keys.values(), b"first\n", metadata=scope)
+        if change in keys:
+            keys[change] = "codex_rollout" if change == "source" else "other"
+        else:
+            scope[{"parent": "swarm_parent", "checkout": "swarm_cwd", "revision": "head_sha"}[change]] = "other"
+        second = store_evidence(conn, *keys.values(), b"second\n", metadata=scope, prev_evidence_id=first)
+        with pytest.raises(ValueError, match="crosses capture owners"):
+            load_full_transcript(conn, second)
+
+    @pytest.mark.parametrize("worker_first", [False, True])
+    def test_replay_rejects_mixed_worker_and_ordinary_chain(self, conn, worker_first):
+        worker = {"swarm_parent": "lead", "swarm_cwd": "/checkout", "head_sha": "abc"}
+        first_metadata, second_metadata = (worker, {}) if worker_first else ({}, worker)
+        first = store_evidence(conn, "p", "s", "transcript", b"first\n", metadata=first_metadata)
+        second = store_evidence(
+            conn, "p", "s", "transcript", b"second\n", metadata=second_metadata, prev_evidence_id=first,
+        )
+        with pytest.raises(ValueError, match="crosses capture owners"):
+            load_full_transcript(conn, second)
+
+    def test_replay_rejects_ordinary_chain_across_projects(self, conn):
+        first = store_evidence(conn, "p", "s", "transcript", b"first\n")
+        second = store_evidence(conn, "other", "s", "transcript", b"second\n", prev_evidence_id=first)
+        with pytest.raises(ValueError, match="crosses capture owners"):
+            load_full_transcript(conn, second)
 
 
 class TestSliceStorageDelta:
@@ -170,10 +149,9 @@ class TestSliceStorageDelta:
         assert is_delta and has_new
         assert root_bytes + delta_bytes == full.encode("utf-8")
 
-    def test_raw_root_without_trailing_newline_joins_safely(self):
+    def test_raw_root_without_trailing_newline_joins_safely(self, conn):
         """Gamma post-mortem F6: a root stored raw (no trailing newline) must not
         corrupt the boundary line when concatenated with a delta chunk."""
-        conn = _db()
         full = _make_jsonl(20)
         lines = [ln for ln in full.splitlines() if ln.strip()]
 

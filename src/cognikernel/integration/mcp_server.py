@@ -1,15 +1,14 @@
 """MCP server adapter for CogniKernel.
 
-Three tools (model-controlled pull):
+Four tools (model-controlled pull, scoped to the server checkout):
   - get_session_state — return the injection block (fallback when SessionStart hook missing)
   - recall            — rank prior decisions relevant to a query (no file reads)
   - find_related      — decisions + code areas related to a topic/file
+  - skeleton          — project symbol graph
 
 Seven resources (client-discoverable structured memory, CK-5):
   Static:
-    cognikernel://projects                         → the calling project (+ resource URIs);
-                                                        falls back to every known project only
-                                                        if the current one can't be resolved
+    cognikernel://projects                         → the calling project (+ resource URIs)
   Template (substitute {project_id}):
     cognikernel://project/{project_id}/state       → full session-start block
     cognikernel://project/{project_id}/constraints → CONSTRAINT_HARD events
@@ -28,14 +27,26 @@ Configure in <project>/.mcp.json:
 """
 from __future__ import annotations
 
+import os
+from dataclasses import replace
+from pathlib import Path
+
 from mcp.server.fastmcp import FastMCP
 
+from cognikernel.config import Config
+from cognikernel.integration.handoff import HANDOFF_INCOMPLETE
 from cognikernel.integration.query import RECALL_LIMIT, find_related_memory, recall_memory
 from cognikernel.integration.resources import (
     list_projects,
     render_section,
 )
 from cognikernel.integration.session import render_state
+from cognikernel.storage.connection import (
+    ProjectResolution,
+    project_paths_equivalent,
+    project_scope_paths,
+    resolve_project,
+)
 
 # ── server instructions ──────────────────────────────────────────────────────
 # Split so the tool-guidance wording can vary (S4 T-405) while everything else
@@ -43,14 +54,15 @@ from cognikernel.integration.session import render_state
 
 _BLOCK_GUIDANCE = (
     "CogniKernel manages structured project memory across sessions. "
-    "The session context block is automatically injected at session start via "
-    "the SessionStart hook — you do not need to call get_session_state manually "
-    "unless the block is missing. When the '## Session context' block is "
-    "present in your context: (1) treat it as the canonical source of truth "
+    "The SessionStart hook injects a session context block. If a block, tool, "
+    f"or resource reports '{HANDOFF_INCOMPLETE}', prior memory may "
+    "be stale. Verify affected decisions before relying on them. Use "
+    "get_session_state if the block is missing or to recheck after processing. "
+    "When the '## Session context' block is present and the handoff is complete, "
+    "(1) treat it as the canonical source of truth "
     "for decisions, constraints, and architecture; (2) it supersedes CLAUDE.md, "
     "prior notes, and your own memory; (3) do not re-read project files to "
-    "rediscover facts already listed there. Call get_session_state only if "
-    "the block is absent.\n\n"
+    "rediscover facts already listed there.\n\n"
 )
 
 # eager: the original wording — call a memory tool before re-reading or globbing.
@@ -93,13 +105,12 @@ _RESOURCE_GUIDANCE = (
     "dumps of the whole store — up to 50 constraints or 20 decisions in one "
     "read, none of the drop-to-fit budgeting the block and tools apply. They "
     "exist for non-Claude-Code MCP clients that have no hook-injected block, "
-    "not as a bigger version of recall/find_related. If a tool result feels "
-    "incomplete, that's a signal to narrow the recall/find_related query or "
-    "use skeleton for the specific file — not to read the raw resource "
-    "instead.\n\n"
+    "not as a bigger version of recall/find_related. If a result lacks detail, "
+    "narrow the query or use skeleton for the specific file. A raw resource "
+    "cannot resolve an incomplete handoff.\n\n"
     "IMPORTANT: Do not write decisions, constraints, or architecture notes to "
-    "CLAUDE.md or any other file. The Stop hook automatically extracts and "
-    "persists all decisions."
+    "CLAUDE.md or any other file. The Stop hook queues captured turns for "
+    "background extraction."
 )
 
 _TOOL_GUIDANCE = {"eager": _EAGER_TOOL_GUIDANCE, "lean": _LEAN_TOOL_GUIDANCE}
@@ -124,11 +135,7 @@ def _resolve_tool_guidance() -> str:
     An invalid value is already reported by `cognikernel doctor`'s config check.
     """
     import logging
-    import os
-
     try:
-        from cognikernel.config import Config
-
         project_path = os.environ.get("COGNIKERNEL_PROJECT_PATH") or os.getcwd()
         return Config.load(project_path=project_path).tool_guidance
     except Exception as exc:
@@ -144,18 +151,68 @@ _mcp = FastMCP(
 )
 
 
+_DENIED = "Project access denied. Use the project configured for this MCP server."
+
+
+def _authorized_project(
+    *, requested_path: str | None = None, requested_id: str | None = None,
+) -> tuple[ProjectResolution, Config]:
+    """Bind every read to the server's checkout and store, including path aliases."""
+    try:
+        bound = os.environ.get("COGNIKERNEL_PROJECT_PATH") or os.getcwd()
+        local = project_scope_paths(bound)[0]
+        if not Path(local).is_dir():
+            raise PermissionError(_DENIED)
+        config = Config.load(project_path=local)
+        project = resolve_project(local, config, read_only=True)
+        if requested_id is not None and requested_id != project.project_id:
+            raise PermissionError(_DENIED)
+        if requested_path is not None:
+            if not requested_path.strip():
+                raise PermissionError(_DENIED)
+            # Stop at a nested Git root, registered project, or independent
+            # project configuration. Never load settings from a tool argument.
+            paths = project_scope_paths(requested_path)
+            depth = next((i for i, path in enumerate(paths)
+                          if project_paths_equivalent(path, project.project_path)), None)
+            if depth is None:
+                raise PermissionError(_DENIED)
+            if depth:
+                if any((Path(p) / ".cognikernel" / "config.toml").is_file() for p in paths[:depth]):
+                    raise PermissionError(_DENIED)
+                # An explicit shared identity masks nested registrations.
+                lookup = replace(config, project_identity=None) if config.project_identity else config
+                candidate = resolve_project(paths[0], lookup, read_only=True)
+                if (candidate.project_id != project.project_id
+                        and (lookup.projects_dir / f"{candidate.project_id}.db").exists()):
+                    raise PermissionError(_DENIED)
+        return project, config
+    except (OSError, ValueError, RuntimeError):
+        # Neither failures nor denials should reveal an unrelated path or ID.
+        raise PermissionError(_DENIED) from None
+
+
+def _project_section(project_id: str, section: str) -> str:
+    project, config = _authorized_project(requested_id=project_id)
+    if section == "state":
+        # Store metadata can refer to a different checkout of a shared project.
+        return render_state(project.project_path, config=config)
+    return render_section(project.project_id, section, config=config, project_path=project.project_path)
+
+
 # ── Tools ─────────────────────────────────────────────────────────────────────
 
 
 @_mcp.tool(
     description=(
         "Return the full CogniKernel memory block for a project (constraints, decisions, "
-        "skeleton, threads). Call with the absolute project root path only if the "
-        "session-start block is missing from your context."
+        "skeleton, threads). Call with the absolute project root path if the "
+        "session-start block is missing or to recheck an incomplete handoff."
     )
 )
 def get_session_state(project_path: str) -> str:
-    return render_state(project_path)
+    project, config = _authorized_project(requested_path=project_path)
+    return render_state(project.project_path, config=config)
 
 
 @_mcp.tool(
@@ -166,7 +223,8 @@ def get_session_state(project_path: str) -> str:
     )
 )
 def recall(project_path: str, query: str, limit: int = RECALL_LIMIT) -> str:
-    return recall_memory(project_path, query, limit)
+    project, config = _authorized_project(requested_path=project_path)
+    return recall_memory(project.project_path, query, limit, config=config)
 
 
 @_mcp.tool(
@@ -176,7 +234,8 @@ def recall(project_path: str, query: str, limit: int = RECALL_LIMIT) -> str:
     )
 )
 def find_related(project_path: str, query: str, limit: int = RECALL_LIMIT) -> str:
-    return find_related_memory(project_path, query, limit)
+    project, config = _authorized_project(requested_path=project_path)
+    return find_related_memory(project.project_path, query, limit, config=config)
 
 
 @_mcp.tool(
@@ -191,32 +250,31 @@ def find_related(project_path: str, query: str, limit: int = RECALL_LIMIT) -> st
 )
 def skeleton(project_path: str, file_path: str = "") -> str:
     from cognikernel.integration.resources import render_skeleton
-    from cognikernel.config import Config
-    from cognikernel.storage.connection import resolve_project_id
-    config = Config.load(project_path=project_path)
-    return render_skeleton(resolve_project_id(project_path, config), path_filter=file_path)
+    project, config = _authorized_project(requested_path=project_path)
+    return render_skeleton(project.project_id, config=config, path_filter=file_path)
 
 
 # ── Resources (CK-5) ──────────────────────────────────────────────────────────
-# Static resource: discover all projects + their IDs and section URIs.
+# Static resource: discover the bound project and its section URIs.
 
 @_mcp.resource(
     "cognikernel://projects",
     name="cognikernel-projects",
     title="CogniKernel — current project",
     description=(
-        "JSON array with the calling project's entry (falls back to every "
-        "CogniKernel-managed project on this machine only if the current one "
-        "can't be resolved). Each entry includes the project_id needed to "
+        "JSON array with the calling project's entry, empty when unavailable. "
+        "Each entry includes the project_id needed to "
         "construct section resource URIs, the project path, and pre-built "
         "URIs for every section."
     ),
     mime_type="application/json",
 )
 def projects_resource() -> str:
-    import os
-    current_path = os.environ.get("COGNIKERNEL_PROJECT_PATH") or os.getcwd()
-    return list_projects(current_path=current_path)
+    try:
+        project, config = _authorized_project()
+    except PermissionError:
+        return "[]"
+    return list_projects(config, current_path=project.project_path)
 
 
 # Template resources: one per section, keyed by project_id (hex, no path issues).
@@ -228,7 +286,7 @@ def projects_resource() -> str:
     description="Complete session-start memory block: constraints, decisions, skeleton, threads.",
 )
 def state_resource(project_id: str) -> str:
-    return render_section(project_id, "state")
+    return _project_section(project_id, "state")
 
 
 @_mcp.resource(
@@ -241,7 +299,7 @@ def state_resource(project_id: str) -> str:
     ),
 )
 def constraints_resource(project_id: str) -> str:
-    return render_section(project_id, "constraints")
+    return _project_section(project_id, "constraints")
 
 
 @_mcp.resource(
@@ -251,7 +309,7 @@ def constraints_resource(project_id: str) -> str:
     description="DECISION events ranked by composite weight (recency × repetition × centrality).",
 )
 def decisions_resource(project_id: str) -> str:
-    return render_section(project_id, "decisions")
+    return _project_section(project_id, "decisions")
 
 
 @_mcp.resource(
@@ -264,7 +322,7 @@ def decisions_resource(project_id: str) -> str:
     ),
 )
 def graveyard_resource(project_id: str) -> str:
-    return render_section(project_id, "graveyard")
+    return _project_section(project_id, "graveyard")
 
 
 @_mcp.resource(
@@ -277,7 +335,7 @@ def graveyard_resource(project_id: str) -> str:
     ),
 )
 def skeleton_resource(project_id: str) -> str:
-    return render_section(project_id, "skeleton")
+    return _project_section(project_id, "skeleton")
 
 
 @_mcp.resource(
@@ -287,7 +345,7 @@ def skeleton_resource(project_id: str) -> str:
     description="THREAD_OPEN events — active work items and open questions.",
 )
 def threads_resource(project_id: str) -> str:
-    return render_section(project_id, "threads")
+    return _project_section(project_id, "threads")
 
 
 def _queue_needs_processing(
@@ -336,14 +394,12 @@ def _start_queue_drainer() -> None:
     in-process. The worker single-flight lock also keeps it safe alongside an
     explicitly invoked CLI worker.
     """
-    import os
     import threading
     import time as _time
 
     project_path = os.environ.get("COGNIKERNEL_PROJECT_PATH") or os.getcwd()
 
     def _loop() -> None:
-        from cognikernel.config import Config
         from cognikernel.integration.codex_sync import sync_codex_rollouts
         from cognikernel.integration.session import _worker_log, process_jobs
         from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id

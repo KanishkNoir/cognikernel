@@ -25,8 +25,10 @@ import re
 from pathlib import Path
 
 from cognikernel.config import Config
-from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
-from cognikernel.storage.migrations import run_migrations
+from cognikernel.integration.claim_delivery import read_claim_delivery
+from cognikernel.integration.handoff import read_handoff
+from cognikernel.integration.query import DeliveryFilter, annotate_reports
+from cognikernel.storage.connection import get_query_connection, get_readonly_connection, resolve_project_id
 
 _NOT_FOUND = "No CogniKernel data for this project. Run `cognikernel init <project_path>`."
 
@@ -50,13 +52,31 @@ def _db_path(project_id: str, config: Config) -> Path | None:
     return db_path if db_path.exists() else None
 
 
-def _events(conn, project_id: str, event_type: str, limit: int = 50) -> list:
-    return conn.execute(
-        "SELECT payload, weight FROM events "
-        "WHERE project_id=? AND event_type=? AND archived=0 AND superseded_by IS NULL "
-        "ORDER BY weight DESC LIMIT ?",
-        (project_id, event_type, limit),
-    ).fetchall()
+def _events(
+    db_path: Path, config: Config, project_id: str, event_type: str,
+    project_path: str | None, limit: int = 50,
+) -> tuple[str, list[dict], bool]:
+    """Read handoff status and the live section from the same SQLite snapshot."""
+    with get_query_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        notice = read_handoff(conn, project_id, config, check_projection=False).notice()
+        scope = DeliveryFilter(read_claim_delivery(conn, project_id, project_path))
+        # The constraints and graveyard headings assert binding policy. Never
+        # promote a worker's proposal by placing it under those headings.
+        policy = event_type in ("CONSTRAINT_HARD", "APPROACH_ABANDONED_DO_NOT_RETRY")
+        reserve = len(scope.deliveries) if policy else len(scope.excluded_ids)
+        rows = conn.execute(
+            "SELECT id, payload, weight FROM events "
+            "WHERE project_id=? AND event_type=? AND archived=0 AND superseded_by IS NULL "
+            "ORDER BY weight DESC, id LIMIT ?",
+            (project_id, event_type, limit + reserve),
+        ).fetchall()
+        if policy:
+            scope.withheld.update(row["id"] for row in rows if row["id"] in scope.deliveries)
+            rows = [row for row in rows if row["id"] not in scope.deliveries]
+        visible = scope.visible([dict(row) for row in rows], limit)
+        annotate_reports(conn, project_id, visible, scope)
+        return scope.prefix(notice), visible, bool(scope.withheld)
 
 
 def _fmt_event(row, idx: int, *, show_weight: bool = False) -> list[str]:
@@ -64,7 +84,7 @@ def _fmt_event(row, idx: int, *, show_weight: bool = False) -> list[str]:
     desc = (payload.get("description") or "").strip()
     rationale = (payload.get("rationale") or "").strip()
     weight_tag = f" [weight: {row['weight']:.2f}]" if show_weight else ""
-    lines = [f"{idx}. {desc}{weight_tag}"]
+    lines = [f"{idx}. {desc}{weight_tag}{row.get('verification_label', '')}"]
     if rationale:
         lines.append(f"   Rationale: {rationale}")
     return lines
@@ -74,54 +94,32 @@ def _fmt_event(row, idx: int, *, show_weight: bool = False) -> list[str]:
 
 
 def list_projects(config: Config | None = None, current_path: str | None = None) -> str:
-    """Return JSON array of known CogniKernel projects.
-
-    Scans ~/.cognikernel/projects/*.db and reads the project_path from meta.
-    Projects without a stored path (pre-migration) are listed with path=null.
-
-    `current_path`: when given and it resolves to a known store, the scan is
-    scoped to that ONE project instead of every project ever tracked on the
-    machine. Without this, an agent asking "what's my project_id" to build a
-    resource URI for its own project got back every other project's name,
-    path, and event count too — a cross-project disclosure with no purpose
-    the caller needed. Falls back to the full (unscoped) list when
-    `current_path` is absent or unresolvable, preserving discovery for a
-    generic MCP client that doesn't know its own project path.
-
-    Resolution goes through `resolve_project_id` (the same function every
-    other project-id call site uses — init, hooks, CLI, the other MCP tools),
-    not a bare `hash_project_path`, so a project using the `project_identity`
-    override or accessed via a WSL/Windows path alias still scopes correctly
-    instead of silently falling through to the full list — a real gap in an
-    earlier version of this scoping, caught by review before it shipped.
-    """
-    config = config or Config.load()
-    projects_dir = config.projects_dir
-    if not projects_dir.exists():
-        return json.dumps([])
-
-    db_files = sorted(projects_dir.glob("*.db"))
-    if current_path:
+    """List only the calling project when scoped. Local callers may omit the path."""
+    if current_path is not None:
+        if not current_path.strip():
+            return "[]"
         try:
-            scoped_config = Config.load(project_path=current_path)
-            current_id = resolve_project_id(current_path, scoped_config)
-        except Exception:
-            current_id = None
-        if current_id is not None:
-            scoped = [f for f in db_files if f.stem == current_id]
-            if scoped:
-                db_files = scoped
+            config = config or Config.load(project_path=current_path)
+            current_id = resolve_project_id(current_path, config, read_only=True)
+            db_path = _db_path(current_id, config)
+        except (OSError, ValueError, RuntimeError):
+            return "[]"
+        if db_path is None:
+            return "[]"
+        db_files = [db_path]
+    else:
+        config = config or Config.load()
+        db_files = sorted(config.projects_dir.glob("*.db"))
 
     projects: list[dict] = []
     for db_file in db_files:
         project_id = db_file.stem
         try:
-            with get_connection(db_file) as conn:
-                run_migrations(conn)
+            with get_readonly_connection(db_file) as conn:
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key='project_path'"
                 ).fetchone()
-                project_path = (row["value"] if row and row["value"] else None)
+                project_path = current_path or (row["value"] if row and row["value"] else None)
                 name = Path(project_path).name if project_path else project_id
                 event_count = conn.execute(
                     "SELECT COUNT(*) FROM events WHERE project_id=? AND archived=0 "
@@ -150,84 +148,76 @@ def list_projects(config: Config | None = None, current_path: str | None = None)
 # ── section renderers ─────────────────────────────────────────────────────────
 
 
-def render_constraints(project_id: str, config: Config | None = None) -> str:
+def render_constraints(project_id: str, config: Config | None = None, *, project_path: str | None = None) -> str:
     """CONSTRAINT_HARD events — decisions that must never be violated."""
     config = config or Config.load()
     db_path = _db_path(project_id, config)
     if db_path is None:
         return _NOT_FOUND
     try:
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            rows = _events(conn, project_id, "CONSTRAINT_HARD")
+        prefix, rows, withheld = _events(db_path, config, project_id, "CONSTRAINT_HARD", project_path)
         if not rows:
-            return "No hard constraints established yet."
+            return prefix + ("No eligible hard constraints." if withheld else "No hard constraints established yet.")
         lines = ["### Hard constraints — never violate\n"]
         for i, row in enumerate(rows, 1):
             lines.extend(_fmt_event(row, i))
-        return "\n".join(lines)
+        return prefix + "\n".join(lines)
     except Exception as exc:
         return f"Error reading constraints: {exc}"
 
 
-def render_decisions(project_id: str, config: Config | None = None) -> str:
+def render_decisions(project_id: str, config: Config | None = None, *, project_path: str | None = None) -> str:
     """DECISION events ranked by weight — key architectural choices."""
     config = config or Config.load()
     db_path = _db_path(project_id, config)
     if db_path is None:
         return _NOT_FOUND
     try:
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            rows = _events(conn, project_id, "DECISION", limit=20)
+        prefix, rows, withheld = _events(db_path, config, project_id, "DECISION", project_path, limit=20)
         if not rows:
-            return "No decisions recorded yet."
+            return prefix + ("No eligible decisions." if withheld else "No decisions recorded yet.")
         lines = ["### Key decisions (highest weight first)\n"]
         for i, row in enumerate(rows, 1):
             lines.extend(_fmt_event(row, i, show_weight=True))
-        return "\n".join(lines)
+        return prefix + "\n".join(lines)
     except Exception as exc:
         return f"Error reading decisions: {exc}"
 
 
-def render_graveyard(project_id: str, config: Config | None = None) -> str:
+def render_graveyard(project_id: str, config: Config | None = None, *, project_path: str | None = None) -> str:
     """APPROACH_ABANDONED_DO_NOT_RETRY — explicitly rejected, never revisit."""
     config = config or Config.load()
     db_path = _db_path(project_id, config)
     if db_path is None:
         return _NOT_FOUND
     try:
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            rows = _events(conn, project_id, "APPROACH_ABANDONED_DO_NOT_RETRY")
+        prefix, rows, withheld = _events(db_path, config, project_id, "APPROACH_ABANDONED_DO_NOT_RETRY", project_path)
         if not rows:
-            return "No rejected approaches recorded yet."
+            return prefix + ("No eligible rejected approaches." if withheld else "No rejected approaches recorded yet.")
         lines = ["### Rejected approaches — do not re-suggest\n"]
         for i, row in enumerate(rows, 1):
             lines.extend(_fmt_event(row, i))
-        return "\n".join(lines)
+        return prefix + "\n".join(lines)
     except Exception as exc:
         return f"Error reading graveyard: {exc}"
 
 
-def render_threads(project_id: str, config: Config | None = None) -> str:
+def render_threads(project_id: str, config: Config | None = None, *, project_path: str | None = None) -> str:
     """THREAD_OPEN events — active work items and open questions."""
     config = config or Config.load()
     db_path = _db_path(project_id, config)
     if db_path is None:
         return _NOT_FOUND
     try:
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            rows = _events(conn, project_id, "THREAD_OPEN", limit=10)
+        prefix, rows, withheld = _events(db_path, config, project_id, "THREAD_OPEN", project_path, limit=10)
         if not rows:
-            return "No open threads."
+            return prefix + ("No eligible open threads." if withheld else "No open threads.")
         lines = ["### Open work items\n"]
         for i, row in enumerate(rows, 1):
             payload = json.loads(row["payload"])
             desc = (payload.get("description") or "").strip()
-            lines.append(f"{i}. {desc}")
-        return "\n".join(lines)
+            lines.append(f"{i}. {desc}{row.get('verification_label', '')}")
+        return prefix + "\n".join(lines)
     except Exception as exc:
         return f"Error reading threads: {exc}"
 
@@ -251,8 +241,7 @@ def render_skeleton(
     if db_path is None:
         return _NOT_FOUND
     try:
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
+        with get_query_connection(db_path) as conn:
             from cognikernel.symbols.store import load_symbol_edges, load_symbol_nodes
             nodes = load_symbol_nodes(conn, project_id)
             edges = load_symbol_edges(conn, project_id)
@@ -290,8 +279,7 @@ def render_state(project_id: str, config: Config | None = None) -> str:
         return _NOT_FOUND
     try:
         # Resolve project_path from meta so we can call the existing render_state.
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
+        with get_query_connection(db_path) as conn:
             row = conn.execute(
                 "SELECT value FROM meta WHERE key='project_path'"
             ).fetchone()
@@ -317,8 +305,12 @@ _SECTION_MAP = {
 }
 
 
-def render_section(project_id: str, section: str, config: Config | None = None) -> str:
+def render_section(
+    project_id: str, section: str, config: Config | None = None, *, project_path: str | None = None,
+) -> str:
     fn = _SECTION_MAP.get(section)
     if fn is None:
         return f"Unknown section '{section}'. Valid: {', '.join(_SECTION_MAP)}"
+    if section not in ("skeleton", "state"):
+        return fn(project_id, config, project_path=project_path)
     return fn(project_id, config)

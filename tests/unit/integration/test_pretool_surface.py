@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from cognikernel.integration.query import surface_prohibitions_for_edit
 
 
@@ -165,6 +167,78 @@ def test_surface_recorded_on_pretool_channel(tmp_path: Path, monkeypatch) -> Non
     second = surface_prohibitions_for_edit(proj, diff, session_id="sess-A")
     assert "Redis" in first
     assert second == ""
+
+
+@pytest.mark.parametrize("target_type", ["absolute", "relative", "nested", "foreign_cwd"])
+def test_bound_edit_does_not_surface_foreign_project_prohibitions(tmp_path, monkeypatch, capsys, target_type):
+    from cognikernel.config import Config
+    from cognikernel.integration.hooks import _pretool_edit
+    from cognikernel.integration.session import init_project
+    from cognikernel.storage.connection import get_db_path, resolve_project_id
+
+    own, _, own_db = _project(tmp_path, monkeypatch)
+    own = Path(own)
+    other = own / "nested" if target_type == "nested" else tmp_path / "foreign"
+    other.mkdir()
+    (other / ".claude").mkdir()
+    (other / ".claude" / "settings.json").write_text("{}")
+    init_project(other)
+    own_cfg = Config.load(project_path=own)
+    _insert(own_db, resolve_project_id(own, own_cfg),
+            "never store money values as float; money columns are local integer cents",
+            etype="CONSTRAINT_HARD", subject="money type")
+    cfg = Config.load(project_path=other)
+    pid = resolve_project_id(other, cfg)
+    db = get_db_path(cfg, pid)
+    _insert(db, pid, "never store money values as float; money columns use private ledger scales",
+            etype="CONSTRAINT_HARD", subject="money type")
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(own))
+    path = str(other / "money.py") if target_type != "relative" else "../foreign/money.py"
+    cwd = other if target_type == "foreign_cwd" else own
+    payload = {"tool_name": "Edit", "cwd": str(cwd), "session_id": "foreign-attempt",
+               "tool_input": {"file_path": path, "new_string": "amount = float(cents) / 100  # money values as float"}}
+    _pretool_edit(payload)
+    result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert result == {"hookEventName": "PreToolUse", "permissionDecision": "allow"}
+
+    # A relative target in an owned subdirectory still uses the bound store.
+    app = own / "app"
+    app.mkdir()
+    payload.update(cwd=str(app), session_id="own-attempt")
+    payload["tool_input"]["file_path"] = "money.py"
+    _pretool_edit(payload)
+    result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert "local integer cents" in result["additionalContext"]
+    assert "private ledger scales" not in result["additionalContext"]
+
+
+def test_pending_handoff_qualifies_only_matching_edits_and_preserves_allow(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from cognikernel.config import Config
+    from cognikernel.integration.handoff import HANDOFF_INCOMPLETE
+    from cognikernel.integration.hooks import _pretool_edit
+    from cognikernel.integration.session import session_capture
+
+    proj, pid, db = _project(tmp_path, monkeypatch)
+    _insert(db, pid, "never store money values as float, use integer cents", etype="CONSTRAINT_HARD")
+    session_capture(proj, "correction", '{"content":"private correction"}')
+    diff = "amount = float(cents) / 100  # money value stored as float column"
+    tight = replace(Config.load(project_path=proj), query_injection_max_tokens=50)
+    assert surface_prohibitions_for_edit(proj, diff, config=tight, session_id="reader") == ""
+
+    def edit(text):
+        _pretool_edit({"tool_name": "Edit", "cwd": proj, "session_id": "reader",
+                       "tool_input": {"new_string": text}})
+        result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+        assert result["permissionDecision"] == "allow"
+        return result.get("additionalContext")
+
+    assert edit("print('hello')") is None
+    warning = edit(diff)
+    assert warning.startswith(HANDOFF_INCOMPLETE) and "integer cents" in warning
+    assert "private correction" not in warning
+    assert edit(diff) is None
 
 
 def test_disabled_by_config(tmp_path: Path, monkeypatch) -> None:

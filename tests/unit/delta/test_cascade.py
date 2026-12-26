@@ -63,34 +63,18 @@ def insert_component_event(
     return cursor.lastrowid  # type: ignore[return-value]
 
 
-def set_event_id(event: Event, row_id: int) -> Event:
-    event.id = row_id
-    return event
-
-
 # ── cascade_component_status ──────────────────────────────────────────────────
 
 class TestCascadeComponentStatus:
-    def test_non_cascade_status_returns_zero(self, conn: sqlite3.Connection) -> None:
-        e = make_status_event(payload={"path": "a.py", "status": "stable"})
-        e.id = 1
-        assert cascade_component_status(conn, e) == 0
-
-    def test_in_progress_status_returns_zero(self, conn: sqlite3.Connection) -> None:
-        e = make_status_event(payload={"path": "a.py", "status": "in_progress"})
-        e.id = 1
-        assert cascade_component_status(conn, e) == 0
-
-    def test_cascaded_from_guard_returns_zero(self, conn: sqlite3.Connection) -> None:
-        e = make_status_event(payload={
-            "path": "a.py",
-            "status": "blocked",
-            "cascaded_from": 99,
-        })
-        e.id = 1
+    @pytest.mark.parametrize("status", ["stable", "in_progress"])
+    def test_non_cascade_status_skips_existing_dependents(self, conn: sqlite3.Connection, status: str) -> None:
+        insert_component_event(conn, "src/router.py", "stable", ["src/api.py"])
+        e = make_status_event(payload={"path": "src/api.py", "status": status})
+        e.id = 99
         assert cascade_component_status(conn, e) == 0
 
     def test_no_target_path_returns_zero(self, conn: sqlite3.Connection) -> None:
+        insert_component_event(conn, "src/router.py", "stable", [""])
         e = make_status_event(payload={"status": "blocked"})
         e.id = 1
         assert cascade_component_status(conn, e) == 0
@@ -100,65 +84,20 @@ class TestCascadeComponentStatus:
         e.id = 1
         assert cascade_component_status(conn, e) == 0
 
-    def test_blocked_cascades_to_dependents(self, conn: sqlite3.Connection) -> None:
-        insert_component_event(
-            conn, "src/router.py", "stable", ["src/api.py"], "dep1"
-        )
-        e = make_status_event(
-            payload={"path": "src/api.py", "status": "blocked"},
-            content_hash="trig1",
-        )
+    @pytest.mark.parametrize("status", ["blocked", "abandoned"])
+    def test_cascade_inserts_one_review_linked_to_source(self, conn: sqlite3.Connection, status: str) -> None:
+        dep_id = insert_component_event(conn, "src/router.py", "stable", ["src/api.py"])
+        e = make_status_event(payload={"path": "src/api.py", "status": status})
         e.id = 99
-        count = cascade_component_status(conn, e)
-        assert count == 1
-
-    def test_abandoned_cascades_to_dependents(self, conn: sqlite3.Connection) -> None:
-        insert_component_event(
-            conn, "src/router.py", "stable", ["src/api.py"], "dep1"
-        )
-        e = make_status_event(
-            payload={"path": "src/api.py", "status": "abandoned"},
-            content_hash="trig1",
-        )
-        e.id = 99
-        count = cascade_component_status(conn, e)
-        assert count == 1
-
-    def test_cascade_inserts_needs_review_event(self, conn: sqlite3.Connection) -> None:
-        insert_component_event(
-            conn, "src/router.py", "stable", ["src/api.py"], "dep1"
-        )
-        e = make_status_event(
-            payload={"path": "src/api.py", "status": "blocked"},
-            content_hash="trig1",
-        )
-        e.id = 99
-        cascade_component_status(conn, e)
-        row = conn.execute(
-            "SELECT payload FROM events WHERE event_type = 'COMPONENT_STATUS' AND id != 1"
-        ).fetchone()
-        assert row is not None
-        payload = json.loads(row["payload"])
-        assert payload["status"] == "needs_review"
-        assert payload["path"] == "src/router.py"
-        assert "cascaded_from" in payload
-
-    def test_cascade_sets_cascaded_from(self, conn: sqlite3.Connection) -> None:
-        insert_component_event(
-            conn, "src/router.py", "stable", ["src/api.py"], "dep1"
-        )
-        e = make_status_event(
-            payload={"path": "src/api.py", "status": "blocked"},
-            content_hash="trig1",
-        )
-        e.id = 99
-        cascade_component_status(conn, e)
+        assert cascade_component_status(conn, e) == 1
         rows = conn.execute(
-            "SELECT payload FROM events WHERE event_type = 'COMPONENT_STATUS' AND id > 1"
+            "SELECT payload FROM events WHERE event_type = 'COMPONENT_STATUS' AND id != ?", (dep_id,)
         ).fetchall()
         assert len(rows) == 1
         payload = json.loads(rows[0]["payload"])
-        assert payload["cascaded_from"] == 99
+        assert payload["status"] == "needs_review"
+        assert payload["path"] == "src/router.py"
+        assert payload["cascaded_from"] == e.id
 
     def test_cascade_does_not_recurse(self, conn: sqlite3.Connection) -> None:
         """A cascaded event (has cascaded_from) must not trigger further cascade."""

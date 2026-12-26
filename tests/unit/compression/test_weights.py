@@ -126,9 +126,11 @@ class TestComputeWeight:
         w_old = compute_weight(old, {}, {}, current_session=10)
         assert w_recent > w_old
 
-    def test_higher_mention_count_raises_weight(self) -> None:
+    def test_mentions_raise_activity_weight_but_not_claim_weight(self) -> None:
         once = _make_event(mention_count=1)
         five = _make_event(mention_count=5)
+        assert compute_weight(five, {}, {}) == compute_weight(once, {}, {})
+        once.event_type = five.event_type = "COMPONENT_STATUS"
         assert compute_weight(five, {}, {}) > compute_weight(once, {}, {})
 
     def test_in_flux_file_boosts_weight(self) -> None:
@@ -140,9 +142,11 @@ class TestComputeWeight:
         assert compute_weight(with_flux, cmap, {}) > compute_weight(without, {}, {})
 
     def test_full_formula_example_from_deep_dive(self) -> None:
-        # Hard constraint, 5 mentions, last session 2 ago, in_flux + high centrality
+        # Hard constraint, 4 independent checks, last session 2 ago, in_flux + high centrality
+        from cognikernel.model import Verification
+
         e = _make_event(
-            event_type="CONSTRAINT_HARD", mention_count=5,
+            event_type="CONSTRAINT_HARD", verification=Verification(checks=4, methods=4),
             last_mentioned_session=8,
             payload={"description": "No Redis", "rationale": "", "affected_files": ["auth.py"]},
         )

@@ -6,20 +6,14 @@ with "Module '...' does not exist." the instant any contract references a missin
 module — so that one typo silently disabled enforcement of every contract, and
 real layering drift accumulated underneath with zero signal.
 
-There is no CI in this repo, so the guardrail lives where the guard runs: the
-test suite. These tests assert (1) every module named by every contract is
-importable — so a typo can never silently zero enforcement again — and (2) when
-import-linter is installed, the contracts actually evaluate and all pass.
+CI runs lint-imports in its architecture job. Keep the configuration checks
+here so even a missing or empty contract list fails the test suite.
 """
 from __future__ import annotations
 
 import importlib.util
-import shutil
-import subprocess
 import tomllib
 from pathlib import Path
-
-import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PYPROJECT = _REPO_ROOT / "pyproject.toml"
@@ -60,24 +54,3 @@ def test_contracts_are_declared() -> None:
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
     contracts = data.get("tool", {}).get("importlinter", {}).get("contracts", [])
     assert len(contracts) >= 3, "expected the layered + forbidden-upstream contracts"
-
-
-def test_import_linter_passes_when_installed() -> None:
-    """When import-linter is available, the contracts must actually evaluate and
-    all pass — i.e. the run is not aborting and the layering holds."""
-    if shutil.which("lint-imports") is None:
-        pytest.skip("import-linter not installed in this environment")
-    result = subprocess.run(
-        ["lint-imports"],
-        cwd=str(_REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    out = result.stdout + result.stderr
-    # The run must have evaluated contracts (not aborted on a missing module) ...
-    assert "does not exist" not in out, f"import-linter aborted: {out}"
-    assert "Contracts:" in out, f"import-linter did not evaluate contracts: {out}"
-    # ... and all of them must pass.
-    assert result.returncode == 0, f"import-linter found broken contracts:\n{out}"
-    assert "broken" not in out.split("Contracts:")[-1] or "0 broken" in out

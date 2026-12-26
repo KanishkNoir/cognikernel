@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
@@ -39,7 +40,7 @@ def codex_env(tmp_path, monkeypatch):
     project = tmp_path / "proj"
     project.mkdir()
     cfg = Config.load(project_path=str(project))
-    cfg = __import__("dataclasses").replace(cfg, codex_home=codex_home)
+    cfg = replace(cfg, codex_home=codex_home, codex_sync_enabled=True)
     return project, codex_home / "sessions", cfg
 
 
@@ -134,13 +135,13 @@ class TestCodexSync:
 
     def test_matching_project_identity_is_captured_across_checkout_paths(self, codex_env):
         project, sessions, cfg = codex_env
-        cfg = __import__("dataclasses").replace(cfg, project_identity="shared-project")
+        cfg = replace(cfg, project_identity="shared-project")
         other_checkout = project.parent / "other-checkout"
         (other_checkout / ".cognikernel").mkdir(parents=True)
         (other_checkout / ".git").mkdir()
         (other_checkout / "src").mkdir()
         (other_checkout / ".cognikernel" / "config.toml").write_text(
-            'project_identity = "shared-project"\n',
+            'project_identity = "shared-project"\ncodex_sync_enabled = true\n',
             encoding="utf-8",
         )
 
@@ -169,13 +170,13 @@ class TestCodexSync:
 
     def test_missing_sessions_dir_is_failopen(self, codex_env, tmp_path):
         project, _, cfg = codex_env
-        cfg = __import__("dataclasses").replace(cfg, codex_home=tmp_path / "nonexistent")
+        cfg = replace(cfg, codex_home=tmp_path / "nonexistent")
         stats = sync_codex_rollouts(str(project), cfg)
         assert stats == {"scanned": 0, "matched": 0, "captured": 0, "jobs": 0, "enabled": True}
 
     def test_disabled_is_noop(self, codex_env):
         project, sessions, cfg = codex_env
-        cfg = __import__("dataclasses").replace(cfg, codex_sync_enabled=False)
+        cfg = replace(cfg, codex_sync_enabled=False)
         _write_rollout(sessions, "rollout-a.jsonl",
                        _rollout(str(project), "sid-a", "Use Redis.", "ok"))
         stats = sync_codex_rollouts(str(project), cfg)
@@ -206,3 +207,77 @@ class TestCodexSync:
         _write_rollout(sessions, "rollout-bad.jsonl", "not json at all\n{partial")
         stats = sync_codex_rollouts(str(project), cfg)  # must not raise
         assert stats["captured"] == 0
+
+
+def _header(project, **meta):
+    return json.dumps({"type": "session_meta", "payload": {"cwd": str(project), **meta}}) + "\n"
+
+
+def _spawn(parent):
+    return {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}
+
+
+def test_ambiguous_or_internal_threads_never_gain_main_session_authority(codex_env, caplog):
+    project, sessions, cfg = codex_env
+    cfg = replace(cfg, capture_subagents=True)
+    ambiguous = [
+        {}, {"id": " "}, {"id": "worker", "thread_source": "guardian_review"},
+        {"id": "worker", "source": {"subagent": {"other": "review"}}},
+        {"id": "worker", "thread_source": "subagent", "session_id": "unverified"},
+        {"id": "worker", "agent_path": "/root/worker"},
+        {"source": _spawn("parent")}, {"id": "worker", "source": _spawn(None)},
+        {"id": "worker", "source": _spawn("worker")},
+        {"id": "worker", "source": _spawn("parent"), "parent_thread_id": "different"},
+        {"id": "worker", "source": _spawn("parent"), "git": {"commit_hash": []}},
+    ]
+    for i, meta in enumerate(ambiguous):
+        _write_rollout(sessions, f"rollout-secret-path-{i}.jsonl",
+                       _header(project, **meta) + '{"type":"response_item","payload":"secret-content"}')
+    assert sync_codex_rollouts(project, cfg)["captured"] == 0
+    assert not (cfg.projects_dir / f"{hash_project_path(project)}.db").exists()
+    assert "capture.rejected" in caplog.text
+    assert "secret-path" not in caplog.text and "secret-content" not in caplog.text
+
+
+def test_worker_opt_in_is_checked_on_both_named_checkouts(codex_env):
+    project, sessions, cfg = codex_env
+    cfg = replace(cfg, project_identity="shared", capture_subagents=True)
+    other = project.parent / "other"
+    (other / ".cognikernel").mkdir(parents=True)
+    settings = other / ".cognikernel" / "config.toml"
+    _write_rollout(sessions, "rollout-child.jsonl", _header(
+        other, id="worker", source=_spawn("parent"), git={"commit_hash": "abc"},
+    ))
+    for scan, workers in [("false", "true"), ("true", "false"), ("true", "true")]:
+        settings.write_text(
+            f'project_identity = "shared"\ncodex_sync_enabled = {scan}\ncapture_subagents = {workers}\n',
+            encoding="utf-8",
+        )
+        if scan == workers == "true":
+            assert sync_codex_rollouts(project, replace(cfg, capture_subagents=False))["jobs"] == 0
+            break
+        assert sync_codex_rollouts(project, cfg)["jobs"] == 0
+    assert sync_codex_rollouts(project, cfg)["jobs"] == 1
+    db, = cfg.projects_dir.glob("*.db")
+    with get_connection(db) as conn:
+        worker, metadata = conn.execute("SELECT session_id, metadata FROM raw_evidence").fetchone()
+    assert worker == "worker"
+    assert json.loads(metadata)["swarm_parent"] == "parent"
+    assert json.loads(metadata)["swarm_cwd"] == str(other.resolve())
+    assert json.loads(metadata)["head_sha"] == "abc"
+
+
+def test_scan_rejects_mixed_or_oversize_transcripts_and_continues(codex_env, monkeypatch):
+    project, sessions, cfg = codex_env
+    monkeypatch.setattr("cognikernel.integration.codex_sync.MAX_TRANSCRIPT_BYTES", 4096)
+    header = _header(project, id="own")
+    _write_rollout(sessions, "rollout-repeat.jsonl", header + header)
+    _write_rollout(sessions, "rollout-joined.jsonl", header + _header(project.parent, id="foreign"))
+    _write_rollout(sessions, "rollout-mixed.jsonl", header + json.dumps({
+        "type": "turn_context", "payload": {"cwd": str(project.parent)},
+    }))
+    _write_rollout(sessions, "rollout-huge.jsonl", header + "x" * 4096)
+    _write_rollout(sessions, "rollout-valid.jsonl", _header(project, id="valid"))
+    assert sync_codex_rollouts(project, cfg)["captured"] == 1
+    with get_connection(get_db_path(cfg, hash_project_path(project))) as conn:
+        assert [r[0] for r in conn.execute("SELECT session_id FROM raw_evidence")] == ["valid"]

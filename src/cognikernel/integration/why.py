@@ -17,7 +17,8 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from cognikernel.model import Event
+from cognikernel.model import CLAIM_TYPES, Event, Verification
+from cognikernel.storage.reports import verifications
 from cognikernel.storage.events import get_events_for_projection
 from cognikernel.storage.evidence import load_evidence, load_full_transcript
 from cognikernel.storage.projections import Projection, build_projection
@@ -253,6 +254,13 @@ def _explain(conn: sqlite3.Connection, event: Event, order: dict[str, SessionPos
     chain = supersession_chain(conn, event.id)
     transitions = claim_transitions(conn, [e.id for e in chain] + [event.id])
     provenance = claim_provenance(conn, event.id)
+    verification = verifications(conn, event.project_id, event_ids=[event.id]).get(event.id, Verification())
+    reports = conn.execute(
+        """SELECT r.report_id, r.origin_id, r.method_id, r.kind, r.outcome, r.recorded_at,
+                  r.source_evidence_id, s.session_id AS worker_id
+           FROM claim_reports r LEFT JOIN raw_evidence s ON s.id=r.source_evidence_id
+           WHERE r.event_id=? ORDER BY r.recorded_at, r.report_id""", (event.id,)
+    ).fetchall()
 
     source = None
     for row in provenance:
@@ -287,6 +295,9 @@ def _explain(conn: sqlite3.Connection, event: Event, order: dict[str, SessionPos
         "stored_weight": event.weight,
         "importance": _importance(event, projection),
         "mention_count": event.mention_count,
+        "verification": {**asdict(verification), "status": verification.status,
+                         "unknown_methods": verification.unknown_methods, "credit": verification.credit,
+                         "reports": [dict(r) for r in reports]},
         "created_at": event.created_at,
         "session": _session(order, event.session_id),
         "admission": {key: payload[key] for key in _ADMISSION_KEYS if payload.get(key)},
@@ -379,12 +390,18 @@ def _importance_lines(claim: dict[str, Any]) -> list[str]:
     if not imp["ranked"]:
         return [_line("importance", f"not ranked: {imp['reason']}"), stored_line]
     f = imp["factors"]
+    if claim["event_type"] not in CLAIM_TYPES:
+        basis = _plural(imp["mention_count"], "mention")
+    elif claim["verification"]["disputes"]:
+        basis = "baseline only, disputed"
+    else:
+        basis = "baseline + " + _plural(claim["verification"]["credit"], "independent method")
     files = "no files" if not imp["affected_files"] else _plural(len(imp["affected_files"]), "file")
     return [
         _line("importance", f"weight {imp['weight']:.2f} · rank {imp['rank']} of {imp['of']} {imp['bucket']}"),
         _line("", f"= base {f['base']:.2f} ({claim['event_type']}) × recency {f['recency']:.2f} "
                   f"({_plural(imp['sessions_ago'], 'session')} ago) × repetition {f['repetition']:.2f} "
-                  f"({_plural(imp['mention_count'], 'mention')})"),
+                  f"({basis})"),
         _line("", f"  × centrality {f['centrality']:.2f} ({files}) × activity {f['activity']:.2f} ({files}) "
                   f"× type {f['type']:.2f}"),
         _line("", f"  × quality {f.get('quality', 1.0):.2f} "
@@ -403,11 +420,35 @@ def _render_one(claim: dict[str, Any]) -> str:
     ]
 
     confidence = claim["confidence"]
+    delivery = claim.get("worker_delivery")
+    if delivery:
+        summary = delivery["label"]
+        if delivery["status"] != "proposal":
+            summary += " · " + delivery["status"].replace("_", " ")
+        if delivery["siblings"]:
+            summary += " · alternatives " + ", ".join(f"#{eid}" for eid in delivery["siblings"])
+        lines.append(_line("delivery", summary))
     lines.append(_line("authority", " · ".join([
         claim["authority"] or "not recorded",
         f"confidence {confidence:.2f}" if isinstance(confidence, (int, float)) else "confidence not recorded",
         f"mentioned {claim['mention_count']}x",
     ])))
+
+    v = claim["verification"]
+    if claim["event_type"] in CLAIM_TYPES:
+        lines.append(_line("verification", (
+            f"{v['status']} · {_plural(v['checks'], 'supporting check')} · "
+            f"{_plural(v['methods'], 'independent method')} · {_plural(v['reproductions'], 'reproduction')} · "
+            f"{_plural(v['unknown_methods'], 'check')} with unknown method · "
+            f"{_plural(v['repeats'], 'repeat')} · {_plural(v['unknown'], 'unknown origin')} · "
+            f"{_plural(v['disputes'], 'dispute')}"
+            if v["reports"] else "independence unknown · no host reports"
+        )))
+    for report in v["reports"]:
+        source = f" · evidence #{report['source_evidence_id']}" if report["source_evidence_id"] else ""
+        method = f" · method {report['method_id'] or 'unknown'}" if report["kind"] == "check" else ""
+        lines.append(_line("", f"{report['report_id']} · {report['kind']} · {report['outcome']} · "
+                               f"origin {report['origin_id'] or 'unknown'}{method}{source}"))
 
     admission = claim["admission"]
     lines.append(_line("admission", "admitted · " + (

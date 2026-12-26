@@ -26,7 +26,7 @@ def initialized(tmp_path: Path, monkeypatch):
     proj.mkdir()
     init_project(str(proj))
     codex_home = tmp_path / "codex"
-    cfg = dataclasses.replace(Config.load(project_path=str(proj)), codex_home=codex_home)
+    cfg = dataclasses.replace(Config.load(project_path=str(proj)), codex_sync_enabled=True, codex_home=codex_home)
     return proj, codex_home, cfg
 
 

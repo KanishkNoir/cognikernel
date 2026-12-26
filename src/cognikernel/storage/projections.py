@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from cognikernel.model import Verification, is_worker_proposal
+from cognikernel.storage.reports import verifications
 from cognikernel.storage.sections import (
     COMPONENT_TYPES as _COMPONENT_TYPES,
     DECISION_TYPES as _DECISION_TYPES,
@@ -14,6 +16,8 @@ from cognikernel.storage.sections import (
     THREAD_TYPES as _THREAD_TYPES,
 )
 from cognikernel.utils.paths import canonicalize_path, is_bare_basename
+
+_PROJECTION_FORMAT = "3"
 
 
 @dataclass
@@ -27,6 +31,7 @@ class Projection:
     graveyard: list[dict[str, Any]] = field(default_factory=list)
     active_threads: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
+    claim_review: str = ""  # derived for a checkout at delivery time
 
 
 # ── reads ────────────────────────────────────────────────────────────────────
@@ -48,11 +53,13 @@ def _fresh_projection_row(conn: sqlite3.Connection, project_id: str) -> sqlite3.
     return conn.execute(
         """
         SELECT p.* FROM state_projections p
-        WHERE p.project_id = ? AND p.event_id_high_water = (
+        WHERE p.project_id = ? AND EXISTS (
+            SELECT 1 FROM meta WHERE key='projection_format:' || p.project_id AND value=?
+        ) AND p.event_id_high_water = (
             SELECT COALESCE(MAX(id), 0) FROM events WHERE project_id = p.project_id
         )
         """,
-        (project_id,),
+        (project_id, _PROJECTION_FORMAT),
     ).fetchone()
 
 
@@ -87,6 +94,10 @@ def save_projection(conn: sqlite3.Connection, projection: Projection, *, commit:
             json.dumps(projection.active_threads, sort_keys=True, separators=(",", ":")),
             projection.summary,
         ),
+    )
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (f"projection_format:{projection.project_id}", _PROJECTION_FORMAT),
     )
     if commit:
         conn.commit()
@@ -153,6 +164,13 @@ def build_projection(
     component_map: dict[str, dict[str, Any]] = {}
     graveyard: list[dict[str, Any]] = []
     active_threads: list[dict[str, Any]] = []
+    worker_evidence = {
+        row[0] for row in conn.execute(
+            "SELECT id FROM raw_evidence WHERE project_id=? AND json_extract(metadata,'$.swarm_parent') IS NOT NULL",
+            (project_id,),
+        )
+    }
+    parent_events = []
 
     for event in events:
         rec: dict[str, Any] = {
@@ -166,11 +184,18 @@ def build_projection(
             "created_at": event.created_at,
             "decision_key": event.decision_key,
         }
+        if is_worker_proposal(event.payload) or event.evidence_id in worker_evidence:
+            rec["worker_proposal"] = True
+            rec["captured_at_sha"] = event.captured_at_sha
+        else:
+            parent_events.append(event)
         if event.event_type in _HARD_TYPES:
             hard_constraints.append(rec)
         elif event.event_type in _GRAVEYARD_TYPES:
             graveyard.append(rec)
         elif event.event_type in _COMPONENT_TYPES:
+            if rec.get("worker_proposal"):
+                continue  # Delegated workers cannot replace the established component map.
             # C2: canonicalize and drop bare-basename noise. Two events with
             # different separator styles or trailing slashes now collapse to
             # one key; an event whose path is just `env.py` (no directory)
@@ -203,12 +228,19 @@ def build_projection(
     # J2.3 + J3.1: golden-record consolidation across the choice family —
     # jointly over hard constraints and decisions (a newer DECISION can be the
     # current value of an older CONSTRAINT's axis), then re-bucketed by the
-    # canonical's own type so each renders in its natural section. Runs before
-    # composite weighting so repetition signals see consolidated counts.
+    # canonical's own type so each renders in its natural section.
     # Read-time only; keyless recs pass through untouched.
     from cognikernel.storage.consolidate import consolidate_by_key
 
-    choice = consolidate_by_key(hard_constraints + ranked_decisions)
+    choices = hard_constraints + ranked_decisions
+    choice = consolidate_by_key([r for r in choices if not r.get("worker_proposal")])
+    choice.extend(r for r in choices if r.get("worker_proposal"))
+    # Attach after consolidation. Checks for an older value of the same
+    # decision key must never transfer to its replacement.
+    by_id = verifications(conn, project_id, at_ms=built_at)
+    for rec in choice + graveyard:
+        if rec["id"] in by_id:
+            rec["verification"] = asdict(by_id[rec["id"]])
     hard_constraints = [r for r in choice if r["event_type"] in _HARD_TYPES]
     ranked_decisions = [r for r in choice if r["event_type"] not in _HARD_TYPES]
 
@@ -218,7 +250,7 @@ def build_projection(
     _apply_composite_weights(
         conn,
         project_id,
-        events,
+        parent_events,
         [hard_constraints, ranked_decisions, graveyard,
          active_threads, list(component_map.values())],
         explain=explain_weights,
@@ -283,6 +315,9 @@ def projection_to_events(proj: Projection):
                     content_hash=r["content_hash"],
                     weight=r["weight"],
                     mention_count=r.get("mention_count", 1),
+                    decision_key=r.get("decision_key"),
+                    captured_at_sha=r.get("captured_at_sha"),
+                    verification=Verification(**r.get("verification", {})),
                     id=r.get("id"),
                 )
             )
@@ -318,6 +353,7 @@ def _apply_composite_weights(
     from cognikernel.storage.events import Event
 
     # Session ordinals — 1..N by first appearance (events are id-ascending).
+    # Caller excludes workers so they cannot advance the parent session clock.
     session_ord: dict[str, int] = {}
     for e in events:
         if e.session_id not in session_ord:
@@ -359,7 +395,9 @@ def _apply_composite_weights(
                 content_hash=rec["content_hash"],
                 weight=rec["weight"],
                 mention_count=rec.get("mention_count", 1),
-                last_mentioned_session=session_ord.get(rec.get("session_id", ""), 0),
+                verification=Verification(**rec.get("verification", {})),
+                last_mentioned_session=(current_session if rec.get("worker_proposal")
+                                        else session_ord.get(rec.get("session_id", ""), 0)),
             )
             if explain:
                 rec["weight_factors"] = {

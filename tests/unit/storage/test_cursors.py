@@ -7,13 +7,11 @@ content_hash dedup in execute_merge; here we test the slice logic in isolation.
 """
 from __future__ import annotations
 
-import hashlib
-import sqlite3
+import json
 
 import pytest
 
 from cognikernel.storage.cursors import (
-    ANCHOR_LINES,
     OVERLAP_LINES,
     IngestCursor,
     compute_anchor,
@@ -21,7 +19,6 @@ from cognikernel.storage.cursors import (
     save_cursor,
     slice_jsonl_for_extraction,
 )
-from cognikernel.storage.migrations import run_migrations
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -29,13 +26,6 @@ from cognikernel.storage.migrations import run_migrations
 def _make_jsonl(n: int) -> str:
     """Produce a fake JSONL with n lines."""
     return "\n".join(f'{{"seq":{i},"type":"user","text":"turn {i}"}}' for i in range(n))
-
-
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    run_migrations(conn)
-    return conn
 
 
 # ── slice_jsonl_for_extraction ────────────────────────────────────────────────
@@ -126,12 +116,7 @@ class TestEquivalenceProperty:
                 ln = ln.strip()
                 if not ln:
                     continue
-                import json
-                try:
-                    obj = json.loads(ln)
-                    seen_seqs.add(obj["seq"])
-                except Exception:
-                    pass
+                seen_seqs.add(json.loads(ln)["seq"])
 
             cursor = IngestCursor("p", "s", new_count, new_anchor, 0)
 
@@ -142,34 +127,23 @@ class TestEquivalenceProperty:
 # ── cursor persistence ─────────────────────────────────────────────────────────
 
 class TestCursorPersistence:
-    def test_save_and_get(self):
-        conn = _db()
-        save_cursor(conn, "proj1", "sess1", 42, "abc123")
-        cursor = get_cursor(conn, "proj1", "sess1")
-        assert cursor is not None
-        assert cursor.last_line_count == 42
-        assert cursor.anchor_sha256 == "abc123"
-
-    def test_get_missing_returns_none(self):
-        conn = _db()
-        assert get_cursor(conn, "proj", "missing") is None
-
-    def test_upsert_advances_cursor(self):
-        conn = _db()
+    def test_cursor_insert_and_advance(self, conn):
+        assert get_cursor(conn, "p", "s") is None
         save_cursor(conn, "p", "s", 10, "anchor1")
+        first = get_cursor(conn, "p", "s")
+        assert (first.last_line_count, first.anchor_sha256) == (10, "anchor1")
+
         save_cursor(conn, "p", "s", 25, "anchor2")
         cursor = get_cursor(conn, "p", "s")
-        assert cursor.last_line_count == 25
-        assert cursor.anchor_sha256 == "anchor2"
+        assert (cursor.last_line_count, cursor.anchor_sha256) == (25, "anchor2")
 
-    def test_cursor_not_updated_on_exception_path(self):
-        """Cursor must only advance after a successful merge, never on exception."""
-        conn = _db()
-        save_cursor(conn, "p", "s", 10, "anchor1")
-        # Simulate: merge raises, cursor stays at 10.
-        try:
+    def test_failed_transaction_preserves_committed_cursor(self, conn):
+        with conn:
+            save_cursor(conn, "p", "s", 10, "anchor1")
+        with pytest.raises(RuntimeError, match="merge failed"), conn:
+            save_cursor(conn, "p", "s", 25, "anchor2")
+            assert get_cursor(conn, "p", "s").last_line_count == 25
             raise RuntimeError("merge failed")
-        except RuntimeError:
-            pass  # cursor.save never called
+
         cursor = get_cursor(conn, "p", "s")
-        assert cursor.last_line_count == 10
+        assert (cursor.last_line_count, cursor.anchor_sha256) == (10, "anchor1")

@@ -34,10 +34,12 @@ def hybrid_candidates(
     project_id: str,
     query_text: str,
     n_per_axis: int = 20,
+    *,
+    excluded_ids: set[int] | frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     """Every candidate either axis surfaced for `query_text`, fused and ranked.
 
-    Returns {dense_available, lexical_available, dense_hits, lexical_hits, fused}.
+    Returns {dense_available, lexical_available, dense_hits, lexical_hits, fused, withheld}.
     `fused` entries are {id, event_type, description, subject, score, dense_rank,
     bm25_rank, cosine}, best first — `score` is normalized RRF in [0, 1]; a rank is
     None when that axis did not surface the event.
@@ -49,15 +51,33 @@ def hybrid_candidates(
     # block on it — a cold model just means the dense axis is absent this call.
     warm()
 
+    # Replace any ineligible rows before assigning axis ranks. Otherwise a
+    # historical match can consume a recall slot or push a live hit below CK-1.
+    pool_size = n_per_axis + len(excluded_ids)
+    withheld: set[int] = set()
+
+    def eligible(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not excluded_ids:
+            return hits
+        visible = []
+        for hit in hits:
+            if hit["id"] in excluded_ids:
+                withheld.add(hit["id"])
+            else:
+                visible.append(hit)
+                if len(visible) == n_per_axis:
+                    break
+        return visible
+
     dense_available = is_ready()
     dense_hits: list[dict[str, Any]] = []
     if dense_available:
         from cognikernel.embedding.retrieval import recall as dense_recall
 
-        dense_hits = dense_recall(conn, project_id, query_text, k=n_per_axis)
+        dense_hits = eligible(dense_recall(conn, project_id, query_text, k=pool_size))
 
     lexical_available = fts_enabled(conn)
-    lex_hits = bm25_search(conn, project_id, query_text, n=n_per_axis)
+    lex_hits = eligible(bm25_search(conn, project_id, query_text, n=pool_size))
 
     fused: dict[int, dict[str, Any]] = {}
 
@@ -97,6 +117,7 @@ def hybrid_candidates(
         "dense_hits": dense_hits,
         "lexical_hits": lex_hits,
         "fused": ranked,
+        "withheld": sorted(withheld),
     }
 
 

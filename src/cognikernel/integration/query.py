@@ -13,9 +13,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cognikernel.config import Config
+from cognikernel.integration.claim_delivery import ClaimDelivery, claim_delivery_notice, read_claim_delivery
+from cognikernel.integration.handoff import HandoffStatus, read_handoff
 from cognikernel.storage.connection import (
     get_connection,
     get_db_path,
@@ -184,35 +187,94 @@ def _lexical_recall(
     ]
 
 
-def _recall_hits(conn: sqlite3.Connection, project_id: str, query: str, k: int) -> list[dict]:
-    """Hybrid retrieval (BM25 ∪ dense → RRF) with a deterministic last resort.
+@dataclass
+class DeliveryFilter:
+    """One read surface. Explain only the worker matches that surface withheld."""
 
-    `hybrid_recall` handles the degradation ladder internally (both axes → RRF;
-    one axis → that axis alone; model warm-up is kicked but never awaited). It
-    returns [] only when NEITHER axis is available — no FTS5 in this SQLite
-    build and no loaded embedding model — in which case the legacy Jaccard scan
-    keeps recall correct on a minimal install.
-    """
-    from cognikernel.retrieval.hybrid import hybrid_recall
+    deliveries: dict[int, ClaimDelivery]
+    withheld: set[int] = field(default_factory=set)
 
-    hits = hybrid_recall(conn, project_id, query, k=k, n_per_axis=RECALL_PER_AXIS)
-    if hits:
-        return hits
-    return _lexical_recall(conn, project_id, query, k)
+    @property
+    def excluded_ids(self) -> set[int]:
+        return {eid for eid, delivery in self.deliveries.items() if not delivery.eligible}
+
+    def notice(self) -> str:
+        return claim_delivery_notice({eid: self.deliveries[eid] for eid in sorted(self.withheld)})
+
+    def prefix(self, handoff_notice: str) -> str:
+        return "".join(line + "\n" for line in (handoff_notice, self.notice()) if line)
+
+    def visible(self, rows: list[dict], limit: int) -> list[dict]:
+        excluded = self.excluded_ids
+        self.withheld.update(row["id"] for row in rows if row["id"] in excluded)
+        return [row for row in rows if row["id"] not in excluded][:limit]
+
+    def candidates(
+        self, conn: sqlite3.Connection, project_id: str, query: str, per_axis: int,
+        *, fallback_limit: int | None = None,
+    ) -> dict:
+        """Fuse only eligible hits. On-demand recall also has a lexical fallback."""
+        from cognikernel.retrieval.hybrid import hybrid_candidates
+
+        excluded = self.excluded_ids
+        result = hybrid_candidates(conn, project_id, query, n_per_axis=per_axis, excluded_ids=excluded)
+        self.withheld.update(result["withheld"])
+        result["fallback"] = None
+        if not result["fused"] and fallback_limit is not None:
+            rows = _lexical_recall(conn, project_id, query, fallback_limit + len(excluded))
+            result["fused"] = self.visible(rows, fallback_limit)
+            result["fallback"] = "legacy lexical scan"
+        return result
+
+
+def _recall_hits(
+    conn: sqlite3.Connection, project_id: str, query: str, k: int,
+    scope: DeliveryFilter | None = None,
+) -> list[dict]:
+    scope = scope or DeliveryFilter(read_claim_delivery(conn, project_id, None))
+    result = scope.candidates(conn, project_id, query, RECALL_PER_AXIS, fallback_limit=k)
+    return result["fused"][:k]
+
+
+def annotate_reports(
+    conn: sqlite3.Connection, project_id: str, hits: list[dict], scope: DeliveryFilter,
+) -> None:
+    """Only expose counts or dissent to the agent. IDs stay in the audit view."""
+    from cognikernel.storage.reports import verifications
+
+    by_id = verifications(conn, project_id, event_ids=[hit["id"] for hit in hits])
+    for hit in hits:
+        worker = scope.deliveries.get(hit["id"])
+        label = worker.label() if worker else ""
+        verification = by_id.get(hit["id"])
+        if verification:
+            if not worker or worker.verification_current:
+                label += verification.label()
+            elif verification.disputes:
+                label += " [disputed at capture]"
+            if verification.disputes:
+                hit["disputed"] = True
+        if label:
+            hit["verification_label"] = label
 
 
 def _fmt_hit(h: dict, extra: str = "") -> str:
     subj = f"[{h['subject']}] " if h.get("subject") else ""
     desc = (h.get("description") or "")[:_MAX_DESC]
-    return f"- ({h['event_type']} · {h['score']:.2f}{extra}) {subj}{desc}"
+    return f"- ({h['event_type']} · {h['score']:.2f}{extra}) {subj}{desc}{h.get('verification_label', '')}"
 
 
-def fit_ck1_budget(passed: list[dict], config: Config) -> tuple[list[str], list[int]]:
-    """The injection size limit: the header plus each passed hit, in order, until
-    the next one would exceed query_injection_max_tokens. Returns (lines, ids)."""
+def fit_ck1_budget(
+    passed: list[dict], config: Config, handoff: HandoffStatus, scope_notice: str = "",
+) -> tuple[list[str], list[int]]:
+    """Reserve space for the notice before adding any claims it qualifies."""
     max_chars = config.query_injection_max_tokens * 4  # tok → approx chars
-    lines = [CK1_HEADER]
-    used = len(CK1_HEADER)
+    notice = handoff.notice()
+    lines = [item for item in (notice, scope_notice) if item] or [CK1_HEADER]
+    used = len("\n".join(lines))
+    if used > max_chars:
+        # Never spend the handoff warning's reserved space on a scope notice.
+        return ([notice], []) if notice and handoff.counts and len(notice) <= max_chars else ([], [])
     injected: list[int] = []
     for h in passed:
         line = _fmt_hit(h)
@@ -221,6 +283,8 @@ def fit_ck1_budget(passed: list[dict], config: Config) -> tuple[list[str], list[
         lines.append(line)
         used += len(line) + 1
         injected.append(h["id"])
+    if not injected and not ((scope_notice or (notice and handoff.counts)) and used <= max_chars):
+        return [], []
     return lines, injected
 
 
@@ -232,6 +296,8 @@ def is_ck1_echo(q_toks: set[str], hit: dict) -> bool:
     """True when a hit merely restates the prompt (the self-echo filter)."""
     from cognikernel.delta.supersede import normalize_for_overlap
 
+    if hit.get("disputed"):
+        return False
     d_toks = normalize_for_overlap(hit.get("description", ""))
     if not d_toks:
         return False
@@ -253,7 +319,8 @@ def select_ck1_hits(
     if q_toks:
         hits = [h for h in hits if not is_ck1_echo(q_toks, h)]
     if seen_ids:
-        hits = [h for h in hits if h["id"] not in seen_ids]
+        # An exposure recorded by ID alone can predate a dissenting report.
+        hits = [h for h in hits if h["id"] not in seen_ids or h.get("disputed")]
     return _ck1_dual_evidence(hits, prompt_text, config)
 
 
@@ -355,7 +422,7 @@ def recall_for_prompt(
 
     Returns a compact snippet (≤ config.query_injection_max_tokens tokens-ish)
     when a relevant, non-redundant prior fact clears the dual-evidence gate.
-    Returns '' (silence) otherwise — silence is the default, not the fallback.
+    A recorded backlog can also warrant just a handoff warning, without hits.
 
     Redundancy = the render ledger: anything this session already saw (block
     or earlier ck1 push) is skipped. This REPLACES the old type-based filter,
@@ -370,22 +437,21 @@ def recall_for_prompt(
             return ""
         with get_connection(db_path) as conn:
             run_migrations(conn)
-            from cognikernel.retrieval.hybrid import hybrid_recall
-
-            hits = hybrid_recall(conn, project_id, prompt_text, k=CK1_CANDIDATES, n_per_axis=CK1_PER_AXIS)
-            if not hits:
-                return ""
+            conn.execute("BEGIN")
+            handoff = read_handoff(conn, project_id, config, check_projection=False)
+            scope = DeliveryFilter(read_claim_delivery(conn, project_id, project_path))
+            hits = scope.candidates(conn, project_id, prompt_text, CK1_PER_AXIS)["fused"][:CK1_CANDIDATES]
+            annotate_reports(conn, project_id, hits, scope)
             seen: set[int] = set()
-            if session_id:
+            if session_id and hits:
                 from cognikernel.storage.render_ledger import rendered_event_ids
 
                 seen = rendered_event_ids(conn, project_id, session_id)
             passed = select_ck1_hits(hits, prompt_text, config, seen)
-            if not passed:
-                return ""
-            lines, injected = fit_ck1_budget(passed, config)
-            if not injected:
-                return ""
+            lines, injected = fit_ck1_budget(passed, config, handoff, scope.notice())
+            # Release the snapshot before writing the ledger. A concurrent
+            # worker may have committed since this read transaction began.
+            conn.commit()
             if session_id and injected:
                 from cognikernel.storage.render_ledger import record_rendered
 
@@ -435,11 +501,16 @@ def surface_prohibitions_for_edit(
             return ""
         with get_connection(db_path) as conn:
             run_migrations(conn)
+            conn.execute("BEGIN")
             # #56: pull a BROAD pool, then re-rank by (authority, overlap) — NOT
             # by raw BM25 rank. The live Relay run proved rank≤1/BM25 surfaced a
             # token-dense impl-detail prohibition and buried the architecture one
             # (D5/D16) at BM25 ranks 6-9. Selection, not retrieval, was the gap.
-            hits = prohibition_search(conn, project_id, diff_text, n=config.pretool_pool_size)
+            # K2 speaks as the user's prior policy. A worker proposal cannot
+            # authorize this wording, even when it matches the current revision.
+            workers = read_claim_delivery(conn, project_id, project_path)
+            hits = prohibition_search(conn, project_id, diff_text, n=config.pretool_pool_size + len(workers))
+            hits = [h for h in hits if h["id"] not in workers][:config.pretool_pool_size]
             if not hits:
                 return ""
             seen: set[int] = set()
@@ -505,22 +576,36 @@ def surface_prohibitions_for_edit(
                     break
             if not passed:
                 return ""
-            lines = ["[CogniKernel — you previously ruled this out]"]
+            notice = read_handoff(conn, project_id, config, check_projection=False).notice()
+            conn.commit()  # Release the advisory snapshot before recording exposure.
+            lines = [notice] if notice else []
+            lines.append("[CogniKernel — you previously ruled this out]")
+            footer = (
+                "Check the latest decision before relying on this rule. Re-affirm any intentional change."
+                if notice else
+                "Re-affirm in your message if this change is intentional; otherwise honor the prior decision."
+            )
+            # Use the per-turn injection budget for qualified advisories. A
+            # claim and its warning must fit together or neither is delivered.
+            used = len("\n".join([*lines, footer]))
+            delivered = []
             for h in passed:
                 approach = (h.get("description") or "")[:_MAX_DESC]
                 rationale = (h.get("rationale") or "").strip()
                 tail = f" — {rationale[:_MAX_DESC]}" if rationale else ""
-                lines.append(f"- {approach}{tail}")
-            lines.append(
-                "Re-affirm in your message if this change is intentional; "
-                "otherwise honor the prior decision."
-            )
+                line = f"- {approach}{tail}"
+                used += len(line) + 1
+                if notice and used > config.query_injection_max_tokens * 4:
+                    break
+                lines.append(line)
+                delivered.append(h["id"])
+            if not delivered:
+                return ""
+            lines.append(footer)
             if session_id:
                 from cognikernel.storage.render_ledger import record_rendered
 
-                record_rendered(
-                    conn, project_id, session_id, [h["id"] for h in passed], "pretool"
-                )
+                record_rendered(conn, project_id, session_id, delivered, "pretool")
         return "\n".join(lines)
     except Exception:  # never raise into the hook; silence on any error
         return ""
@@ -529,14 +614,22 @@ def surface_prohibitions_for_edit(
 def recall_memory(project_path: str, query: str, limit: int = RECALL_LIMIT, config: Config | None = None) -> str:
     """Return prior decisions/constraints most relevant to `query`, ranked."""
     try:
+        config = config or Config.load(project_path=project_path)
         project_id, db_path = _resolve(project_path, config, read_only=True)
         if not db_path.exists():
             return "No CogniKernel memory exists for this project yet."
         with get_query_connection(db_path) as conn:
-            hits = _recall_hits(conn, project_id, query, limit)
+            conn.execute("BEGIN")
+            notice = read_handoff(conn, project_id, config, check_projection=False).notice()
+            scope = DeliveryFilter(read_claim_delivery(conn, project_id, project_path))
+            hits = _recall_hits(conn, project_id, query, limit, scope)
+            annotate_reports(conn, project_id, hits, scope)
+        prefix = scope.prefix(notice)
         if not hits:
-            return f"No stored decisions relevant to: {query!r}"
-        return "\n".join(
+            if scope.withheld:
+                return prefix + f"No eligible decisions relevant to: {query!r}"
+            return prefix + f"No stored decisions relevant to: {query!r}"
+        return prefix + "\n".join(
             [f"CogniKernel — decisions relevant to {query!r}:"] + [_fmt_hit(h) for h in hits]
         )
     except Exception as exc:  # never raise into the MCP layer
@@ -550,32 +643,45 @@ def find_related_memory(project_path: str, query: str, limit: int = 8, config: C
     `find_related` (semantic neighbours ∪ symbol-graph-adjacent events).
     """
     try:
+        config = config or Config.load(project_path=project_path)
         project_id, db_path = _resolve(project_path, config, read_only=True)
         if not db_path.exists():
             return "No CogniKernel memory exists for this project yet."
         with get_query_connection(db_path) as conn:
-            seeds = _recall_hits(conn, project_id, query, 1)
+            conn.execute("BEGIN")
+            notice = read_handoff(conn, project_id, config, check_projection=False).notice()
+            scope = DeliveryFilter(read_claim_delivery(conn, project_id, project_path))
+            seeds = _recall_hits(conn, project_id, query, 1, scope)
             if not seeds:
-                return f"No memory to relate to: {query!r}"
+                prefix = scope.prefix(notice)
+                if scope.withheld:
+                    return prefix + f"No eligible memory to relate to: {query!r}"
+                return prefix + f"No memory to relate to: {query!r}"
             seed = seeds[0]
             from cognikernel.embedding.retrieval import find_related
-            related = find_related(conn, project_id, seed["id"], k=limit)
+            matches = find_related(conn, project_id, seed["id"], k=limit + len(scope.excluded_ids))
+            related = scope.visible(matches, limit)
+            annotate_reports(conn, project_id, [seed, *related], scope)
             meta: dict[int, tuple[str, str, str]] = {}
             ids = [r["id"] for r in related]
             if ids:
                 placeholders = ",".join("?" * len(ids))
                 for row in conn.execute(
-                    f"SELECT id, event_type, payload FROM events WHERE id IN ({placeholders})", ids
+                    f"SELECT id, event_type, payload FROM events WHERE project_id=? AND id IN ({placeholders})",
+                    [project_id, *ids],
                 ).fetchall():
                     p = json.loads(row["payload"])
                     meta[row["id"]] = (row["event_type"], p.get("description", ""), p.get("subject", ""))
+        prefix = scope.prefix(notice)
+        seed_text = seed.get("description", "")[:_MAX_DESC] + seed.get("verification_label", "")
         if not related:
-            return f"No related decisions found for: {query!r} (seed: {seed.get('description','')[:_MAX_DESC]})"
-        lines = [f"CogniKernel — related to {query!r} (seed: {seed.get('description','')[:_MAX_DESC]}):"]
+            return prefix + f"No related decisions found for: {query!r} (seed: {seed_text})"
+        lines = [f"CogniKernel — related to {query!r} (seed: {seed_text}):"]
         for r in related:
             et, desc, subj = meta.get(r["id"], ("?", "", ""))
             subj = f"[{subj}] " if subj else ""
-            lines.append(f"- ({et} · {r['why']} · {r['score']:.2f}) {subj}{desc[:_MAX_DESC]}")
-        return "\n".join(lines)
+            lines.append(f"- ({et} · {r['why']} · {r['score']:.2f}) {subj}{desc[:_MAX_DESC]}"
+                         f"{r.get('verification_label', '')}")
+        return prefix + "\n".join(lines)
     except Exception as exc:  # never raise into the MCP layer
         return f"find_related failed: {exc}"

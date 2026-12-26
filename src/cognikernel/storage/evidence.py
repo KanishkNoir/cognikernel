@@ -26,6 +26,32 @@ class RawEvidence:
     prev_evidence_id: int | None = None
 
 
+def worker_scope(metadata: dict[str, Any]) -> tuple | None:
+    """Keep worker identity separate from ordinary sessions that span commits."""
+    if "swarm_parent" not in metadata:
+        return None
+    return metadata["swarm_parent"], metadata.get("swarm_cwd"), metadata.get("head_sha")
+
+
+def matches_capture_owner(
+    conn: sqlite3.Connection, project_id: str, session_id: str, source_type: str, metadata: dict[str, Any],
+) -> bool:
+    """Check queued occurrences too. The ingest cursor advances only after merge."""
+    scope = worker_scope(metadata)
+    rows = conn.execute(
+        "SELECT DISTINCT source_type, metadata FROM raw_evidence "
+        "WHERE project_id=? AND session_id=? AND source_type IN ('jsonl_transcript','codex_rollout','transcript')",
+        (project_id, session_id),
+    )
+    for row in rows:
+        stored = json.loads(row["metadata"])
+        if not isinstance(stored, dict) or worker_scope(stored) != scope:
+            return False
+        if scope is not None and source_type != row["source_type"]:
+            return False
+    return True
+
+
 def store_evidence(
     conn: sqlite3.Connection,
     project_id: str,
@@ -106,27 +132,33 @@ def load_full_transcript(conn: sqlite3.Connection, evidence_id: int) -> bytes:
     current_id: int | None = evidence_id
 
     # Collect the chain in reverse (leaf → root), then reverse.
-    chain_ids: list[int] = []
+    chain = []
+    owner = None
     while current_id is not None:
         if current_id in visited:
             raise ValueError(f"Cycle detected in evidence chain at id={current_id}")
         visited.add(current_id)
         row = conn.execute(
-            "SELECT id, content_blob, content_encoding, prev_evidence_id FROM raw_evidence WHERE id=?",
+            "SELECT project_id,session_id,source_type,metadata,content_blob,content_encoding,prev_evidence_id "
+            "FROM raw_evidence WHERE id=?",
             (current_id,),
         ).fetchone()
         if row is None:
             raise ValueError(f"Evidence chain broken: id={current_id} not found")
-        chain_ids.append(current_id)
+        identity = (row["project_id"], row["session_id"], row["source_type"],
+                    worker_scope(json.loads(row["metadata"])))
+        if owner is not None and owner != identity:
+            # Schema 22 deduplicated identical bytes project-wide, so an
+            # ordinary legacy chain can reference another session or source.
+            # Preserve those historical links, but require exact ownership
+            # whenever either chunk has worker attribution.
+            if owner[0] != identity[0] or owner[3] is not None or identity[3] is not None:
+                raise ValueError("Evidence chain crosses capture owners")
+        owner = identity
+        chain.append(row)
         current_id = row["prev_evidence_id"]
 
-    chain_ids.reverse()  # root first
-
-    for cid in chain_ids:
-        row = conn.execute(
-            "SELECT content_blob, content_encoding FROM raw_evidence WHERE id=?",
-            (cid,),
-        ).fetchone()
+    for row in reversed(chain):
         blob = row["content_blob"]
         if row["content_encoding"] == "zlib":
             blob = zlib.decompress(blob)

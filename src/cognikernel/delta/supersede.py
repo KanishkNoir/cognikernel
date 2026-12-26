@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 # extraction<->delta layering cycle. Re-exported here for backward compatibility
 # (delta.__init__ exports derive_subject; storage.fts imports STOPWORDS).
 from cognikernel.utils.subject import STOPWORDS, derive_subject  # noqa: F401  (re-export)
+from cognikernel.model import is_worker_proposal
 from cognikernel.quality.detectors import describes_future_session_handoff
 from cognikernel.storage.events import set_superseded_by
 
@@ -219,7 +220,7 @@ def detect_supersession(
     Queries same-type, non-superseded events then applies overlap detection.
     Returns empty list for event types that do not support supersession.
     """
-    if new_event.event_type not in _SUPERSESSION_TYPES:
+    if new_event.event_type not in _SUPERSESSION_TYPES or is_worker_proposal(new_event.payload):
         return []
 
     rows = conn.execute(
@@ -237,7 +238,10 @@ def detect_supersession(
     new_desc = new_event.payload.get("description", "")
     superseded_ids: list[int] = []
     for row in rows:
-        cand_desc = json.loads(row["payload"]).get("description", "")
+        payload = json.loads(row["payload"])
+        if is_worker_proposal(payload):
+            continue
+        cand_desc = payload.get("description", "")
         if supersedes(new_desc, cand_desc):
             superseded_ids.append(row["id"])
 
@@ -393,6 +397,8 @@ def _schema_ddl_scope(payload: dict) -> str:
 def _eligible_candidates(
     conn: sqlite3.Connection, new_event: Event,
 ) -> tuple[list[sqlite3.Row], dict[int, str]]:
+    if is_worker_proposal(new_event.payload):
+        return [], {}
     # Candidate types: always the same type; plus, when the new event is in the
     # choice family, the other choice-family types so a decision can supersede a
     # same-subject constraint and vice-versa (F1). Cross-type matches are held to
@@ -427,7 +433,13 @@ def _eligible_candidates(
     new_handoff = thread_scoped and describes_future_session_handoff(new_desc)
 
     eligible: dict[int, str] = {}
+    policy_rows = []
     for row in rows:
+        payload = json.loads(row["payload"])
+        if is_worker_proposal(payload):
+            # Proposals must not consume a slot in the bounded policy shortlist.
+            continue
+        policy_rows.append(row)
         # Threads collapse narration within one session and may share evidence.
         # Other claims must come from distinct evidence to supersede each other.
         if thread_scoped:
@@ -439,7 +451,6 @@ def _eligible_candidates(
         c_created = row["created_at"]
         if c_created is not None and new_created is not None and c_created > new_created:
             continue
-        payload = json.loads(row["payload"])
         cand_auth = _AUTHORITY_PRECEDENCE.get(payload.get("authority", ""), _AUTHORITY_DEFAULT)
         if new_auth < cand_auth:
             continue
@@ -453,7 +464,7 @@ def _eligible_candidates(
             continue
         eligible[row["id"]] = description
 
-    return rows, eligible
+    return policy_rows, eligible
 
 
 def _candidate_cosines(

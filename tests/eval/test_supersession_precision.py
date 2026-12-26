@@ -175,7 +175,7 @@ def evaluate(threshold: float) -> dict:
     }
 
 
-@pytest.mark.skipif(not is_available(), reason="embedding model not installed")
+@pytest.mark.usefixtures("embedding_model")
 def test_precision_at_current_threshold() -> None:
     from cognikernel.delta.supersede import SUPERSESSION_COSINE_THRESHOLD
     m = evaluate(SUPERSESSION_COSINE_THRESHOLD)
@@ -185,7 +185,7 @@ def test_precision_at_current_threshold() -> None:
     )
 
 
-@pytest.mark.skipif(not is_available(), reason="embedding model not installed")
+@pytest.mark.usefixtures("embedding_model")
 def test_gates_hold_regardless_of_threshold() -> None:
     """The structured gates (provenance/temporal/authority) must block their cases
     even at a permissive threshold — they are not threshold-dependent."""

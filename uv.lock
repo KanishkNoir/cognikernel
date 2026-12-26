@@ -234,7 +234,7 @@ wheels = [
 
 [[package]]
 name = "cognikernel"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -267,7 +267,7 @@ requires-dist = [
     { name = "pyahocorasick", specifier = ">=2.0" },
     { name = "tiktoken", marker = "extra == 'tokens'", specifier = ">=0.5" },
     { name = "tree-sitter", specifier = ">=0.22" },
-    { name = "tree-sitter-language-pack", specifier = ">=1.0" },
+    { name = "tree-sitter-language-pack", specifier = ">=1.0,<2" },
 ]
 provides-extras = ["embedding", "tokens"]
 

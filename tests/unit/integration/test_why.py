@@ -212,7 +212,7 @@ class TestWhyCommand:
         proj, old, new = project
 
         _why(proj, f"#{old}")
-        first_line = capsys.readouterr().out.splitlines()[0]
+        first_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("#"))
 
         assert "superseded" in first_line and f"#{new}" in first_line
 
@@ -229,7 +229,7 @@ class TestWhyCommand:
         proj, _old, new = project
 
         _why(proj, "retry policy")
-        first_line = capsys.readouterr().out.splitlines()[0]
+        first_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("#"))
 
         assert first_line.startswith(f"#{new}")
 

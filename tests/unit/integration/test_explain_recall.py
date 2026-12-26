@@ -124,6 +124,25 @@ def _explain(db: Path, pid: str, query: str, config: Config | None = None, **kw)
 
 
 class TestExplainRecall:
+    def test_worker_commit_between_status_and_search_is_visible_only_on_next_read(self, store, monkeypatch):
+        from cognikernel.integration import explain_recall as audit
+
+        _, pid, db, _ = store
+        read_status = audit.read_handoff
+
+        def commit_after_status(conn, *args, **kwargs):
+            handoff = read_status(conn, *args, **kwargs)
+            with get_connection(db) as writer:
+                insert_event(writer, _mk(pid, "Retry policy uses exponential backoff"))
+                writer.commit()
+            return handoff
+
+        with monkeypatch.context() as patch:
+            patch.setattr(audit, "read_handoff", commit_after_status)
+            first = _explain(db, pid, "exponential")
+        assert not first["candidates"] and not first["ck1"]["candidates"]
+        assert _explain(db, pid, "exponential")["candidates"]
+
     def test_reports_axes_and_the_terms_searched(self, store) -> None:
         _, pid, db, _ = store
 
@@ -302,6 +321,23 @@ class TestExplainRecallCommand:
 
         assert data["query"] == "retry policy"
         assert "superseded" in data["claim"]["verdict"]
+
+    def test_pending_capture_qualifies_prior_claims_in_text_and_json(self, store, capsys):
+        from cognikernel.integration.handoff import HANDOFF_INCOMPLETE
+        from cognikernel.integration.session import session_capture
+
+        proj, _, _, ids = store
+        session_capture(proj, "correction", '{"content":"private correction"}')
+        self._run(proj, "retry policy", as_json=True, claim=str(ids["policy"]))
+        data = json.loads(capsys.readouterr().out)
+        assert data["handoff"]["counts"] == {"pending": 1}
+        assert data["handoff"]["projection"] == "not_used"
+        assert data["claim"]["id"] == ids["policy"]
+        assert data["ck1"]["notice_only"]
+        self._run(proj, "retry policy")
+        text = capsys.readouterr().out
+        assert text.index(HANDOFF_INCOMPLETE) < text.index("6 attempts")
+        assert "only the handoff warning" in text and "private correction" not in text
 
     def test_missing_store_exits_nonzero(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "data"))

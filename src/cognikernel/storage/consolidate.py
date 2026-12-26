@@ -58,7 +58,7 @@ def consolidate_by_key(recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse same-key recs to one canonical each. Keyless recs pass through.
 
     Mirrors the component collapse quantities: mention_count sums across the
-    group (repetition signal preserved for composite weighting), weight takes
+    group (for recurrence history only), weight takes
     the max (nothing drops out of the greedy budget *because* it was grouped).
     """
     by_key: dict[str, list[dict[str, Any]]] = {}

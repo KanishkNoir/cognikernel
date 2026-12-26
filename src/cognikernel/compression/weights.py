@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from cognikernel.compression.centrality import centrality_factor
 from cognikernel.compression.recency import recency_factor
+from cognikernel.model import CLAIM_TYPES
 from cognikernel.quality.detectors import quality_factor
 
 if TYPE_CHECKING:
@@ -90,10 +91,13 @@ def weight_factors(
     number"), so compute_weight is their product and there is one formula.
     """
     affected_files: list[str] = event.payload.get("affected_files", [])
+    # Activity tracks recurrence. A claim gets the baseline plus one credit
+    # per independent method. Copies and reruns provide no extra credit.
+    count = 1 + event.verification.credit if event.event_type in CLAIM_TYPES else event.mention_count
     return {
         "base": BASE_WEIGHT.get(event.event_type, 0.5),
         "recency": recency_factor(max(0, current_session - event.last_mentioned_session)),
-        "repetition": repetition_factor(event.mention_count),
+        "repetition": repetition_factor(count),
         "centrality": centrality_factor(affected_files, centrality_map),
         "activity": activity_factor(affected_files, component_map),
         "type": TYPE_MULTIPLIER.get(event.event_type, 1.0),

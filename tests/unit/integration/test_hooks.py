@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +22,9 @@ import cognikernel.integration.cli as cli
         ("hook-pretool", "pretool_main"),
         ("hook-posttool", "posttool_main"),
         ("hook-posttool-read", "posttool_read_main"),
+        ("hook-user-prompt", "user_prompt_submit_main"),
+        ("hook-subagent-stop", "subagent_stop_main"),
+        ("hook-posttool-grep", "posttool_grep_main"),
     ],
 )
 def test_main_dispatches_each_hook(monkeypatch, subcommand: str, fn: str) -> None:
@@ -33,10 +37,71 @@ def test_main_dispatches_each_hook(monkeypatch, subcommand: str, fn: str) -> Non
     assert called == [fn]
 
 
-def test_hook_entrypoints_cover_all_five() -> None:
+def test_hook_entrypoints_have_callables() -> None:
     import cognikernel.integration.hooks as hooks
+    assert len(cli._HOOK_ENTRYPOINTS) == 8
     for fn in cli._HOOK_ENTRYPOINTS.values():
-        assert callable(getattr(hooks, fn))
+        assert callable(getattr(hooks, fn)), fn
+
+
+def test_bound_posttool_and_grep_do_not_read_or_update_foreign_projects(tmp_path, monkeypatch, capsys):
+    from cognikernel.config import Config
+    from cognikernel.integration import hooks
+    from cognikernel.integration.session import init_project
+    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
+    from cognikernel.storage.grep_cache import store_grep_result
+
+    own = tmp_path / "own"
+    other = tmp_path / "other"
+    stores = []
+    for root in (own, other):
+        (root / ".cognikernel").mkdir(parents=True)
+        (root / ".cognikernel" / "config.toml").write_text("grep_cache_enabled = true\n")
+        (root / "app").mkdir()
+        (root / "app" / "code.py").write_text("def go():\n    return 1\n")
+        init_project(root)
+        config = Config.load(project_path=root)
+        pid = resolve_project_id(root, config)
+        stores.append((pid, get_db_path(config, pid)))
+
+    other_pid, other_db = stores[1]
+    with get_connection(other_db) as conn:
+        store_grep_result(conn, other_pid, "private-specific-pattern", "app", "", "private foreign result")
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(own))
+    payload = {"cwd": str(own), "session_id": "fixture", "tool_name": "Read",
+               "tool_input": {"file_path": str(other / "app" / "code.py")}}
+    monkeypatch.setattr(hooks, "_read_payload", lambda **kwargs: payload)
+    hooks.posttool_read_main()
+    payload["tool_name"] = "Edit"
+    hooks.posttool_main()
+    payload.update(tool_name="Grep", tool_input={"pattern": "private-specific-pattern", "path": "../other/app"},
+                   tool_response="private foreign result")
+    hooks.posttool_grep_main()
+    payload["cwd"] = str(other)
+    payload["tool_input"]["path"] = "app"
+    hooks.pretool_main()
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"] == {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+    }
+    with get_connection(other_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM read_session_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM write_session_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM grep_cache").fetchone()[0] == 1
+
+    # Relative paths from a subdirectory resolve against the host cwd, not process cwd.
+    payload.update(cwd=str(own / "app"), tool_name="Read", tool_input={"file_path": "code.py"})
+    hooks.posttool_read_main()
+    payload["tool_name"] = "Edit"
+    hooks.posttool_main()
+    payload.update(tool_name="Grep", tool_input={"pattern": "local-pattern", "path": "."},
+                   tool_response="local result")
+    hooks.posttool_grep_main()
+    hooks.pretool_main()
+    assert "local result" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecisionReason"]
+    with get_connection(stores[0][1]) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM read_session_cache").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM write_session_cache").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM grep_cache").fetchone()[0] == 1
 
 
 def test_hook_path_does_not_import_session_stack() -> None:
@@ -392,90 +457,43 @@ class TestCaptureHeadSha:
         assert warnings == []
 
 
-class TestStopMainPassesHeadSha:
-    def test_stop_main_includes_head_sha_flag_when_available(
-        self, monkeypatch, tmp_path
-    ) -> None:
-        """stop_main must thread a resolved sha into the capture subprocess
-        command as --head-sha, and must NOT pass the flag at all when no sha
-        is available (an empty --head-sha "" would be a worse signal than
-        omitting the flag — argparse's own default=None already means 'no
-        sha' cleanly)."""
-        import cognikernel.integration.hooks as hooks_mod
+@pytest.mark.parametrize("sha", ["deadbeef" * 5, ""])
+def test_stop_queues_validated_snapshot_with_optional_head_sha(monkeypatch, tmp_path, sha):
+    from cognikernel.integration import hooks
 
-        jsonl_dir = tmp_path / ".claude" / "projects" / "proj"
-        jsonl_dir.mkdir(parents=True)
-        session_id = "sess-headsha"
-        (jsonl_dir / f"{session_id}.jsonl").write_text("{}\n", encoding="utf-8")
-        monkeypatch.setattr(hooks_mod.Path, "home", lambda: tmp_path)
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = tmp_path / "claude" / "projects" / "proj" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(project))
+    row = {"type": "user", "cwd": str(project), "sessionId": "session", "message": {"content": "original"}}
+    raw = json.dumps(row)
+    transcript.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(hooks, "_read_payload", lambda: {
+        "session_id": "session", "cwd": str(project), "transcript_path": str(transcript),
+    })
 
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
+    def change_file(project_dir):
+        transcript.write_text("replaced", encoding="utf-8")
+        return sha
 
-        monkeypatch.setattr(
-            hooks_mod, "_read_payload",
-            lambda: {"session_id": session_id, "cwd": str(project_dir)},
-        )
-        monkeypatch.setattr(hooks_mod, "_capture_head_sha", lambda project_dir: "deadbeef" * 5)
+    calls = []
 
-        captured_cmds: list[list[str]] = []
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        class _FakeCompleted:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            return _FakeCompleted()
-
-        monkeypatch.setattr(hooks_mod.subprocess, "run", _fake_run)
-
-        hooks_mod.stop_main()
-
-        capture_cmds = [c for c in captured_cmds if "capture" in c]
-        assert capture_cmds, f"no capture subprocess launched: {captured_cmds}"
-        assert "--head-sha" in capture_cmds[0]
-        idx = capture_cmds[0].index("--head-sha")
-        assert capture_cmds[0][idx + 1] == "deadbeef" * 5
-        assert not any("process-jobs" in c for c in captured_cmds)
-
-    def test_stop_main_omits_head_sha_flag_when_unavailable(
-        self, monkeypatch, tmp_path
-    ) -> None:
-        import cognikernel.integration.hooks as hooks_mod
-
-        jsonl_dir = tmp_path / ".claude" / "projects" / "proj"
-        jsonl_dir.mkdir(parents=True)
-        session_id = "sess-nosha"
-        (jsonl_dir / f"{session_id}.jsonl").write_text("{}\n", encoding="utf-8")
-        monkeypatch.setattr(hooks_mod.Path, "home", lambda: tmp_path)
-
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
-
-        monkeypatch.setattr(
-            hooks_mod, "_read_payload",
-            lambda: {"session_id": session_id, "cwd": str(project_dir)},
-        )
-        monkeypatch.setattr(hooks_mod, "_capture_head_sha", lambda project_dir: "")
-
-        captured_cmds: list[list[str]] = []
-
-        class _FakeCompleted:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            return _FakeCompleted()
-
-        monkeypatch.setattr(hooks_mod.subprocess, "run", _fake_run)
-
-        hooks_mod.stop_main()
-
-        capture_cmds = [c for c in captured_cmds if "capture" in c]
-        assert capture_cmds, f"no capture subprocess launched: {captured_cmds}"
-        assert "--head-sha" not in capture_cmds[0]
-        assert not any("process-jobs" in c for c in captured_cmds)
+    monkeypatch.setattr(hooks, "_capture_head_sha", change_file)
+    monkeypatch.setattr(hooks.subprocess, "run", fake_run)
+    hooks.stop_main()
+    (cmd, options), = [(cmd, kw) for cmd, kw in calls if "capture" in cmd]
+    assert "--stdin" in cmd and "--no-spawn" in cmd
+    assert cmd[cmd.index("--session-id") + 1] == "session"
+    assert options["input"] == raw.encode("utf-8")
+    assert options["timeout"] == 15
+    if sha:
+        assert cmd[cmd.index("--head-sha") + 1] == sha
+    else:
+        assert "--head-sha" not in cmd
+    assert not any("process-jobs" in cmd for cmd, kw in calls)

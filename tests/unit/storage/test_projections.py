@@ -4,13 +4,50 @@ import time
 import pytest
 
 from cognikernel.storage.events import Event, insert_event
+from cognikernel.storage.evidence import store_evidence
 from cognikernel.storage.projections import (
     Projection,
+    build_projection,
     invalidate_projection,
     load_projection,
     needs_rebuild,
+    rebuild_projection,
     save_projection,
 )
+
+
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+def test_worker_component_cannot_replace_parent_state(conn, legacy_metadata):
+    from cognikernel.storage.events import get_events_for_projection
+
+    path = "auth/middleware.py"
+    established = insert_event(conn, Event(
+        "proj1", "lead", "COMPONENT_STATUS", {"path": path, "status": "stable"}, "lead-component",
+    ))
+    decision = insert_event(conn, Event(
+        "proj1", "lead", "DECISION", {"description": "Use SQLite", "affected_files": [path]}, "decision",
+    ))
+    prior = build_projection(conn, "proj1", get_events_for_projection(conn, "proj1"), explain_weights=True)
+
+    evidence = store_evidence(conn, "proj1", "worker", "transcript", b"old worker output",
+                              metadata={"swarm_parent": "lead"} if legacy_metadata else {})
+    payload = {"path": path, "status": "blocked"}
+    if not legacy_metadata:
+        payload["swarm_scope"] = "scope"
+    worker = insert_event(conn, Event(
+        "proj1", "worker", "COMPONENT_STATUS", payload, "worker-component", evidence_id=evidence,
+        weight=4.0, mention_count=9,
+    ))
+    projected = build_projection(conn, "proj1", get_events_for_projection(conn, "proj1"), explain_weights=True)
+    assert projected.event_id_high_water == worker
+    assert projected.component_map == prior.component_map
+    assert projected.component_map[path]["id"] == established
+    assert projected.ranked_decisions == prior.ranked_decisions
+    assert projected.ranked_decisions[0]["id"] == decision
+    saved = rebuild_projection(conn, "proj1")
+    assert saved.event_id_high_water == worker
+    assert saved.component_map[path]["id"] == established
+    assert not needs_rebuild(conn, "proj1")
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────

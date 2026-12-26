@@ -530,15 +530,22 @@ class TestRenderStateThreadSelection:
                 project_id=project_id, session_id="s1", event_type="DECISION",
                 payload={"description": "Heavy decision %d: %s" % (i, "y" * 300),
                          "rationale": "", "subject": "topic%d" % i},
-                content_hash=("dec%d" % i).ljust(64, "0"), weight=99.0,
+                content_hash=f"dec{i:061d}", weight=99.0,
             )
             for i in range(40)
         ]
         with get_connection(db_path) as conn:
             run_migrations(conn)
             insert_event(conn, winner)
-            for d in decisions:
-                insert_event(conn, d)
+            # Give the decisions real ranking pressure. Right-padding "dec1"
+            # and "dec10" used to create accidental duplicates and a mention
+            # boost, which no longer counts as independent evidence.
+            from cognikernel.storage.reports import record_report
+
+            for i, d in enumerate(decisions):
+                eid = insert_event(conn, d)
+                record_report(conn, project_id, eid, report_id=f"report/{i}",
+                              kind="check", origin_id=f"test/{i}", method_id=f"method/{i}")
             conn.commit()
 
         # The precondition and the tight budget are both derived from the

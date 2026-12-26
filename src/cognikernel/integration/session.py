@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -15,6 +15,7 @@ from cognikernel.storage.connection import (
     get_connection,
     get_db_path,
     get_readonly_connection,
+    project_paths_equivalent,
     project_scope_paths,
     resolve_project,
     resolve_project_id,
@@ -25,11 +26,12 @@ from cognikernel.storage.migrations import (
     require_supported_schema,
     run_migrations,
 )
-from cognikernel.storage.projections import Projection, load_or_rebuild
+from cognikernel.storage.projections import Projection
 
 if TYPE_CHECKING:
     import sqlite3
 
+    from cognikernel.integration.handoff import HandoffStatus
     from cognikernel.storage.events import Event
     from cognikernel.storage.evidence import RawEvidence
     from cognikernel.storage.jobs import ExtractionJob
@@ -73,6 +75,9 @@ def session_end(
     evidence_source_type: str = "transcript",
     evidence_source_path: str = "",
     head_sha: str | None = None,
+    *,
+    swarm_parent: str | None = None,
+    swarm_cwd: str | None = None,
 ) -> dict[str, Any]:
     """Extract events from *transcript* and merge them into the project DB.
 
@@ -97,7 +102,8 @@ def session_end(
     capture, job = _capture_extraction(
         db_path, project_id, session_id, content, evidence_source_type,
         evidence_source_path, git_diff, head_sha,
-        inline=True, extraction_transcript=extraction_transcript,
+        swarm_parent=swarm_parent, swarm_cwd=swarm_cwd or project_path,
+        config=config, project_path=project_path, inline=True, extraction_transcript=extraction_transcript,
     )
     if job is None:
         return {
@@ -128,6 +134,8 @@ def session_capture(
     head_sha: str | None = None,
     *,
     resolved_project: ProjectResolution | None = None,
+    swarm_parent: str | None = None,
+    swarm_cwd: str | None = None,
 ) -> dict[str, Any]:
     """Store the capture and enqueue its extraction without running the worker."""
     config = config or Config.load(project_path=project_path)
@@ -137,8 +145,11 @@ def session_capture(
     stats, _ = _capture_extraction(
         db_path, project_id, session_id, raw_jsonl, evidence_source_type,
         evidence_source_path, git_diff, head_sha,
+        swarm_parent=swarm_parent, swarm_cwd=swarm_cwd or project_path,
+        config=config, project_path=project_path,
     )
-    _log.info("session_capture.done", extra={"session_id": session_id, **stats})
+    if not stats.get("rejected"):
+        _log.info("session_capture.done", extra={"session_id": session_id, **stats})
     return stats
 
 
@@ -152,12 +163,50 @@ def _capture_extraction(
     git_diff: str | None,
     head_sha: str | None,
     *,
+    config: Config,
+    project_path: str | Path,
+    swarm_parent: str | None = None,
+    swarm_cwd: str | Path | None = None,
     inline: bool = False,
     extraction_transcript: str | None = None,
 ) -> tuple[dict[str, Any], ExtractionJob | None]:
     from cognikernel.storage.cursors import get_cursor, slice_storage_delta
-    from cognikernel.storage.evidence import store_evidence
+    from cognikernel.integration.capture_scope import (
+        MAX_TRANSCRIPT_BYTES, codex_cwd_matches_project, project_allowed, reject_capture, valid_actor_id,
+    )
+    from cognikernel.storage.evidence import matches_capture_owner, store_evidence
     from cognikernel.storage.jobs import ack_stage, enqueue_extraction, get_job, recover_orphaned_jobs
+
+    def rejected(reason: str):
+        reject_capture("session", reason)
+        return {"job_id": None, "evidence_id": None, "delta_mode": False, "rejected": reason}, None
+
+    metadata: dict[str, Any] = {}
+    if swarm_parent is not None:
+        if not config.capture_subagents or (source_type == "codex_rollout" and not config.codex_sync_enabled):
+            return rejected("source_disabled")
+        if (source_type not in {"jsonl_transcript", "codex_rollout"}
+                or not valid_actor_id(session_id) or not valid_actor_id(swarm_parent)
+                or session_id == swarm_parent or not swarm_cwd
+                or (head_sha is not None and not valid_actor_id(head_sha))):
+            return rejected("invalid_worker_scope")
+        if len(content if isinstance(content, bytes) else content.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
+            return rejected("transcript_too_large")
+        try:
+            if not project_paths_equivalent(swarm_cwd, project_path):
+                if source_type == "codex_rollout":
+                    target = resolve_project(project_path, config, read_only=True)
+                    allowed = codex_cwd_matches_project(str(swarm_cwd), project_path, config, target, child=True)
+                else:
+                    allowed = project_allowed(swarm_cwd, bound=project_path)
+                if not allowed:
+                    return rejected("invalid_project")
+            metadata["swarm_cwd"] = project_scope_paths(swarm_cwd)[0]
+        except (OSError, ValueError, RuntimeError):
+            return rejected("invalid_project")
+        metadata["swarm_parent"] = swarm_parent
+    if head_sha:
+        metadata["head_sha"] = head_sha
 
     raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
     with get_connection(db_path) as conn:
@@ -166,22 +215,23 @@ def _capture_extraction(
             conn, _pid_alive, project_id=project_id,
             stale_after_ms=(5 if inline else 30) * 60 * 1000,
         )
-        cursor = get_cursor(conn, project_id, session_id, source_type=source_type)
-        if extraction_transcript is not None:
-            cursor = None  # Opaque evidence cannot supply a transcript prefix.
-        delta, is_delta, has_new = slice_storage_delta(raw, cursor)
-        if not has_new:
-            return {"job_id": None, "evidence_id": None, "delta_mode": False}, None
-
-        prev_id = cursor.last_evidence_id if is_delta and cursor is not None else None
-        metadata: dict[str, Any] = {"chain_delta": is_delta}
-        if head_sha:
-            metadata["head_sha"] = head_sha
-        if extraction_transcript is not None:
-            metadata["extraction_transcript"] = extraction_transcript
-
         job = None
         with conn:
+            # Check queued evidence before deduplication or a cursor can hide
+            # a collision. Hold the write lock through enqueue for new owners.
+            conn.execute("BEGIN IMMEDIATE")
+            if not matches_capture_owner(conn, project_id, session_id, source_type, metadata):
+                return rejected("owner_mismatch")
+            cursor = get_cursor(conn, project_id, session_id, source_type=source_type)
+            if extraction_transcript is not None:
+                cursor = None  # Opaque evidence cannot supply a transcript prefix.
+            delta, is_delta, has_new = slice_storage_delta(raw, cursor)
+            if not has_new:
+                return {"job_id": None, "evidence_id": None, "delta_mode": False}, None
+            prev_id = cursor.last_evidence_id if is_delta and cursor is not None else None
+            metadata["chain_delta"] = is_delta
+            if extraction_transcript is not None:
+                metadata["extraction_transcript"] = extraction_transcript
             if git_diff:
                 metadata["git_diff_evidence_id"] = store_evidence(
                     conn, project_id, session_id, "git_diff", git_diff,
@@ -213,6 +263,7 @@ class _ExtractedEvidence:
     line_count: int
     anchor: str
     policy: dict[str, Any] | None
+    worker_transcript: str | None
 
 
 def _extract_evidence(
@@ -233,6 +284,9 @@ def _extract_evidence(
         raise ValueError(f"Evidence {evidence_id} is missing from raw_evidence")
     if not isinstance(evidence.metadata, dict):
         raise ValueError(f"Evidence {evidence_id} has invalid metadata")
+    if job and (job.project_id != evidence.project_id or (
+            "swarm_parent" in evidence.metadata and job.session_id != evidence.session_id)):
+        raise ValueError("Extraction job does not own its evidence")
     content = evidence.content.decode("utf-8", errors="replace")
     if evidence.prev_evidence_id is not None:
         raw = load_full_transcript(conn, evidence_id).decode("utf-8", errors="replace")
@@ -241,7 +295,6 @@ def _extract_evidence(
         raw = evidence.metadata.get("extraction_transcript", content)
         delta = None
     extraction_slice, line_count, anchor = slice_jsonl_for_extraction(raw, None, captured_delta=delta)
-    transcript = transcript_from_source(evidence.source_type, extraction_slice)
 
     git_diff = None
     git_id = evidence.metadata.get("git_diff_evidence_id")
@@ -262,7 +315,21 @@ def _extract_evidence(
         ended_at=evidence.captured_at,
         project_root=str(Path(project_path).resolve()),
     )
-    candidates = extract_session(transcript, meta, git_diff=git_diff, extractor=config.extractor)
+    worker_transcript = None
+    if "swarm_parent" in evidence.metadata:
+        from cognikernel.integration.swarm import worker_events
+
+        # Extract only the new assistant turns. Pair tool replies with calls
+        # from the full evidence chain, including calls in an earlier delta.
+        candidates = worker_events(
+            evidence.source_type, extraction_slice, meta, config.extractor,
+            evidence.metadata["swarm_parent"], evidence.metadata.get("head_sha"),
+            evidence.metadata.get("swarm_cwd"),
+        )
+        worker_transcript = raw
+    else:
+        transcript = transcript_from_source(evidence.source_type, extraction_slice)
+        candidates = extract_session(transcript, meta, git_diff=git_diff, extractor=config.extractor)
     for event in candidates:
         event.evidence_id = evidence_id
         event.captured_at_sha = evidence.metadata.get("head_sha")
@@ -274,7 +341,7 @@ def _extract_evidence(
             "input_format": evidence.source_type,
             "extractor": meta.extraction_policy,
         }
-    return _ExtractedEvidence(evidence, candidates, git_diff, line_count, anchor, policy)
+    return _ExtractedEvidence(evidence, candidates, git_diff, line_count, anchor, policy, worker_transcript)
 
 
 def _merge_extracted_evidence(
@@ -322,6 +389,12 @@ def _process_extraction_job(
             stats = _merge_extracted_evidence(
                 conn, extracted, project_path, config, project_id=job.project_id, session_id=job.session_id,
             )
+            if extracted.worker_transcript is not None:
+                from cognikernel.integration.swarm import capture_reports
+
+                # Retry even after a committed merge. Stable report IDs let
+                # replay finish a crash between the receipt and this ack.
+                capture_reports(conn, extracted.evidence, extracted.worker_transcript)
             ack_stage(conn, job.id, "MERGED", output_ref=json_like_stats(stats))
             # Replayed or late jobs must leave a newer cursor in place.
             if "extraction_transcript" not in extracted.evidence.metadata:
@@ -623,12 +696,38 @@ def get_projection(
     config: Config | None = None,
 ) -> Projection:
     """Return the current (possibly rebuilt) Projection for *project_path*."""
+    return get_projection_with_handoff(project_path, config)[0]
+
+
+def _read_handoff_projection(
+    conn: sqlite3.Connection, project_id: str, project_path: str | Path, config: Config,
+) -> tuple[Projection, HandoffStatus]:
+    """Prepare the projection, then begin the read snapshot for memory delivery."""
+    from cognikernel.integration.claim_delivery import qualify_projection, read_claim_delivery
+    from cognikernel.integration.handoff import read_handoff
+    from cognikernel.storage.projections import load_projection, needs_rebuild, rebuild_projection
+
+    if needs_rebuild(conn, project_id):
+        rebuild_projection(conn, project_id)
+    # A capture or merge can land during rebuild. Read the projection and
+    # its status together, without upgrading a read lock to rebuild.
+    conn.execute("BEGIN")
+    projection = load_projection(conn, project_id)
+    if projection is None:
+        projection = Projection(project_id=project_id, built_at=0, event_id_high_water=-1)
+    deliveries = read_claim_delivery(conn, project_id, project_path)
+    return qualify_projection(projection, deliveries), read_handoff(conn, project_id, config)
+
+
+def get_projection_with_handoff(
+    project_path: str | Path, config: Config | None = None,
+) -> tuple[Projection, HandoffStatus]:
+    """Read the saved projection with the state of its underlying captures."""
     config = config or Config.load(project_path=project_path)
     project_id = resolve_project_id(project_path, config)
-    db_path = get_db_path(config, project_id)
-    with get_connection(db_path) as conn:
+    with get_connection(get_db_path(config, project_id)) as conn, conn:
         run_migrations(conn)
-        return load_or_rebuild(conn, project_id)
+        return _read_handoff_projection(conn, project_id, project_path, config)
 
 
 def _carried_thread_label(active_thread: "Event | None", order: dict, labels: dict[str, str]) -> str:
@@ -677,11 +776,12 @@ def render_state(
     so CK-1 can skip what this session already has in context. Fail-open: a
     ledger error never affects the returned block.
     """
-    from cognikernel.storage import symbol_files as sf
-    from cognikernel.storage.projections import load_or_rebuild, projection_to_events
     from cognikernel.compression.greedy import greedy_fill
+    from cognikernel.compression.token_count import count_tokens
     from cognikernel.injection.ordering import make_injection_context, select_active_thread
     from cognikernel.injection.template import render_with_budget_enforcement_ex
+    from cognikernel.storage import symbol_files as sf
+    from cognikernel.storage.projections import projection_to_events
     from cognikernel.storage.sections import THREAD_TYPES
     from cognikernel.symbols.store import load_symbol_nodes, load_symbol_edges
     from cognikernel.symbols.projection import compress_to_skeleton
@@ -690,12 +790,10 @@ def render_state(
     project_id = resolve_project_id(project_path, config)
     db_path = get_db_path(config, project_id)
 
-    with get_connection(db_path) as conn:
+    with get_connection(db_path) as conn, conn:
         run_migrations(conn)
-        # Source events from the projection (single partition + component-collapse
-        # site, behind the high-water cache) rather than re-querying + re-routing
-        # all events on every render.
-        events = projection_to_events(load_or_rebuild(conn, project_id))
+        projection, handoff = _read_handoff_projection(conn, project_id, project_path, config)
+        events = projection_to_events(projection)
         session_count: int = conn.execute(
             """
             SELECT COUNT(DISTINCT session_id)
@@ -724,6 +822,10 @@ def render_state(
             order, sess_labels = {}, {}
 
     project_name = Path(project_path).resolve().name
+    notice = "\n".join(part for part in (handoff.notice(), projection.claim_review) if part)
+    budget = config.token_budget
+    if notice:
+        budget = max(0, budget - count_tokens(notice + "\n\n"))
     hot_files = _compute_hot_files(events)
     # Only one thread can ever render (template._render_active_thread takes
     # threads[0]), so the rest are pure cost: they consume budget, and every
@@ -743,7 +845,7 @@ def render_state(
     # of that authority is windowing.py:359, hard-wired to
     # event_type="CONSTRAINT_SOFT", which is never a THREAD_OPEN.
     candidates = [e for e in events if e.event_type not in THREAD_TYPES]
-    selected = greedy_fill(candidates, config.token_budget, reserved_tokens=reserve)
+    selected = greedy_fill(candidates, budget, reserved_tokens=reserve)
     if active_thread is not None:
         # Appended, not left in the fill: the renderer treats the active thread
         # as undroppable (template.py:489, :506), but greedy_fill would happily
@@ -764,7 +866,7 @@ def render_state(
         session_number=session_count,
         total_sessions=session_count,
         state_version=1,
-        token_budget=config.token_budget,
+        token_budget=budget,
     )
     ctx.hot_files = hot_files
     ctx.skeleton = skeleton
@@ -772,7 +874,7 @@ def render_state(
     ctx.ckl_v2 = config.ckl_v2
     # J7.2: section caps track the configured budget proportionally so a
     # larger block grows every section, not just the greedy tail.
-    ctx.section_budgets = config.section_budgets.scaled(config.token_budget)
+    ctx.section_budgets = config.section_budgets.scaled(budget)
     # Phase B trust signals — only carried through to the renderer.
     ctx.hook_policy = config.hook_policy
     ctx.tool_guidance = config.tool_guidance
@@ -792,7 +894,18 @@ def render_state(
                 )
         except Exception:
             pass  # ledger is observability, never load-bearing
+    if notice:
+        return f"{notice}\n\n{block}" if block else notice
     return block
+
+
+@dataclass
+class _RebuildSnapshot:
+    evidence_count: int
+    rows: dict[int, dict[str, Any]] = field(default_factory=dict)
+    selected_ids: list[int] = field(default_factory=list)
+    reports: list[sqlite3.Row] = field(default_factory=list)
+    observations: list[sqlite3.Row] = field(default_factory=list)
 
 
 def rebuild_from_raw(
@@ -817,10 +930,10 @@ def rebuild_from_raw(
     db_path = config.projects_dir / f"{project_id}.db"
     sidecar_path = db_path.with_name(db_path.name + ".rebuild")
 
-    evidence_count, rows, selected_ids = _read_rebuild_evidence(db_path, project_id, since_evidence_id, dry_run)
+    snapshot = _read_rebuild_evidence(db_path, project_id, since_evidence_id, dry_run)
     summary = {
         "sidecar_path": str(sidecar_path),
-        "evidence_count": evidence_count,
+        "evidence_count": snapshot.evidence_count,
         "since_evidence_id": since_evidence_id,
     }
     if dry_run:
@@ -851,11 +964,11 @@ def rebuild_from_raw(
                             :original_size_bytes, :stored_size_bytes, :metadata,
                             :llm_extractor_version, :prev_evidence_id)
                     """,
-                    rows.values(),
+                    snapshot.rows.values(),
                 )
 
-            for evidence_id in selected_ids:
-                row = rows[evidence_id]
+            for evidence_id in snapshot.selected_ids:
+                row = snapshot.rows[evidence_id]
                 if row["source_type"] in {"git_diff", "tool_payload"}:
                     continue
                 session_id = row["session_id"]
@@ -875,6 +988,34 @@ def rebuild_from_raw(
                     _log.warning("rebuild.evidence_failed: evidence %s: %s", evidence_id, exc)
                     errors += 1
 
+            # Replay can assign new event IDs and use a later occurrence as
+            # the primary evidence. Keep the original report only when the
+            # same claim identity is linked to one of its original captures.
+            # This also preserves reports on rebuilt historical claims.
+            with conn:
+                conn.executemany(
+                    """INSERT INTO swarm_observations
+                       (scope, node, origin_id, source_evidence_id, passed, pythonpath_src, method_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    snapshot.observations,
+                )
+                restored = conn.executemany(
+                    """INSERT INTO claim_reports(event_id, report_id, origin_id, kind, outcome, recorded_at,
+                                                 source_evidence_id, method_id)
+                       SELECT e.id, ?, ?, ?, ?, ?, ?, ? FROM events e
+                       WHERE e.project_id=? AND e.event_type=? AND e.content_hash=?
+                         AND json_extract(e.payload, '$.swarm_scope') IS ?
+                         AND (json_extract(e.payload, '$.swarm_scope') IS NULL OR e.captured_at_sha IS ?)
+                         AND EXISTS (
+                             SELECT 1 FROM json_each(?) AS original
+                             WHERE original.value=e.evidence_id OR EXISTS (
+                                 SELECT 1 FROM event_provenance p
+                                 WHERE p.event_id=e.id AND p.raw_evidence_id=original.value
+                             )
+                         )""",
+                    snapshot.reports,
+                ).rowcount
+
             # Publish a self-contained database with all WAL changes applied.
             conn.execute("PRAGMA journal_mode=DELETE")
 
@@ -884,11 +1025,13 @@ def rebuild_from_raw(
 
     result = {
         **summary,
-        "dependency_count": len(rows) - evidence_count,
+        "dependency_count": len(snapshot.rows) - snapshot.evidence_count,
         "sessions_processed": len(sessions_seen),
         "total_extracted": total_extracted,
         "total_inserted": total_inserted,
         "total_updated": total_updated,
+        "reports_restored": restored,
+        "reports_unmatched": len(snapshot.reports) - restored,
         "errors": errors,
     }
     _log.info("rebuild.done", extra={"project_id": project_id, **result})
@@ -900,22 +1043,22 @@ def _read_rebuild_evidence(
     project_id: str,
     since_evidence_id: int,
     dry_run: bool,
-) -> tuple[int, dict[int, dict[str, Any]], list[int]]:
+) -> _RebuildSnapshot:
     import json
 
     if not db_path.is_file():
-        return 0, {}, []
+        return _RebuildSnapshot(0)
 
     with get_readonly_connection(db_path) as conn:
         conn.execute("BEGIN")  # All selected rows and dependencies share a snapshot.
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_evidence'").fetchone():
-            return 0, {}, []
+            return _RebuildSnapshot(0)
         if dry_run:
             count = conn.execute(
                 "SELECT COUNT(*) FROM raw_evidence WHERE project_id=? AND id>?",
                 (project_id, since_evidence_id),
             ).fetchone()[0]
-            return count, {}, []
+            return _RebuildSnapshot(count)
 
         rows = {
             row["id"]: dict(row)
@@ -924,7 +1067,8 @@ def _read_rebuild_evidence(
                 (project_id, since_evidence_id),
             )
         }
-        selected_ids = list(rows)
+        snapshot = _RebuildSnapshot(len(rows), rows, list(rows))
+        _read_rebuild_reports(conn, snapshot, project_id, since_evidence_id)
         pending = list(rows.values())
         checked_ids = set(rows)
         while pending:
@@ -951,7 +1095,70 @@ def _read_rebuild_evidence(
                     rows[dependency_id] = dict(dependency)
                     pending.append(rows[dependency_id])
 
-    return len(selected_ids), rows, selected_ids
+        _read_rebuild_observations(conn, snapshot, project_id)
+
+    return snapshot
+
+
+def _read_rebuild_reports(
+    conn: sqlite3.Connection, snapshot: _RebuildSnapshot, project_id: str, since_evidence_id: int,
+) -> None:
+    # Read-only sources include release stores without reports, and the
+    # experimental layouts that predate source or method IDs.
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(claim_reports)")}
+    if not columns:
+        return
+    source = "r.source_evidence_id" if "source_evidence_id" in columns else "NULL"
+    method = "r.method_id" if "method_id" in columns else "NULL"
+    snapshot.reports = conn.execute(
+        f"""WITH occurrences AS (
+                SELECT e.id AS event_id, e.evidence_id AS evidence_id
+                FROM events e JOIN raw_evidence s ON s.id=e.evidence_id
+                WHERE e.project_id=:project AND s.project_id=:project AND s.id > :cutoff
+                UNION
+                SELECT p.event_id, p.raw_evidence_id
+                FROM event_provenance p JOIN raw_evidence s ON s.id=p.raw_evidence_id
+                WHERE s.project_id=:project AND s.id > :cutoff
+            ), selected AS (
+                SELECT event_id, json_group_array(evidence_id) AS evidence_ids
+                FROM occurrences GROUP BY event_id
+            )
+            SELECT r.report_id, r.origin_id, r.kind, r.outcome, r.recorded_at,
+                   {source} AS source_evidence_id, {method}, e.project_id, e.event_type, e.content_hash,
+                   json_extract(e.payload, '$.swarm_scope'), e.captured_at_sha, selected.evidence_ids
+            FROM claim_reports r JOIN events e ON e.id=r.event_id
+            JOIN selected ON selected.event_id=e.id
+            WHERE e.project_id=:project""",
+        {"project": project_id, "cutoff": since_evidence_id},
+    ).fetchall()
+    # A tool-only worker can supply the sole contradiction before the
+    # selected claim arrives. Copy its evidence as a dependency, without
+    # extracting older claims in a partial rebuild.
+    for report in snapshot.reports:
+        source_id = report["source_evidence_id"]
+        if source_id is not None and source_id not in snapshot.rows:
+            row = conn.execute(
+                "SELECT * FROM raw_evidence WHERE project_id=? AND id=?", (project_id, source_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Missing report evidence {source_id} in project {project_id}")
+            snapshot.rows[source_id] = dict(row)
+
+
+def _read_rebuild_observations(conn: sqlite3.Connection, snapshot: _RebuildSnapshot, project_id: str) -> None:
+    import json
+
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(swarm_observations)")}
+    if columns:
+        method = "o.method_id" if "method_id" in columns else "NULL"
+        snapshot.observations = conn.execute(
+            f"""SELECT o.scope, o.node, o.origin_id, o.source_evidence_id,
+                       o.passed, o.pythonpath_src, {method}
+                FROM swarm_observations o JOIN raw_evidence s ON s.id=o.source_evidence_id
+                JOIN json_each(?) AS copied ON copied.value=s.id
+                WHERE s.project_id=?""",
+            (json.dumps(list(snapshot.rows)), project_id),
+        ).fetchall()
 
 
 def _update_symbol_graph(

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,10 @@ def _read_payload(strip_bom: bool = False) -> dict:
 def _find_project_root(file_path: Path) -> Path | None:
     """Walk up to 12 parents for a dir containing .claude/settings.json."""
     current = file_path.resolve().parent if file_path.is_absolute() else file_path.parent
+    home = Path.home().resolve()
     for _ in range(12):
+        if current == home:
+            return None  # The global Claude settings do not own project memory.
         if (current / ".claude" / "settings.json").exists():
             return current
         parent = current.parent
@@ -62,6 +66,62 @@ def _find_project_root(file_path: Path) -> Path | None:
             break
         current = parent
     return None
+
+
+def _tool_scope(payload: dict, target: str = "", *, directory: bool = False) -> tuple[Path, Path] | None:
+    """Resolve tool paths relative to the host cwd, never to a different store."""
+    from dataclasses import replace
+    from cognikernel.config import Config
+    from cognikernel.storage.connection import resolve_project
+
+    try:
+        cwd = payload.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            return None
+        cwd_path = Path(cwd).resolve()
+        if not cwd_path.is_dir() or not isinstance(target, str):
+            return None
+        bound = os.environ.get("COGNIKERNEL_PROJECT_PATH")
+        if bound:
+            root = Path(bound).resolve()
+        else:
+            # An unbound legacy hook may be used by a standalone project with
+            # a store but no Claude configuration in its checkout.
+            local_config = Config.load(project_path=cwd_path)
+            registered = resolve_project(cwd_path, local_config, read_only=True)
+            if (local_config.projects_dir / f"{registered.project_id}.db").is_file():
+                root = Path(registered.project_path).resolve()
+            else:
+                root = _find_project_root(cwd_path / "_") or cwd_path
+        if not root.is_dir() or not cwd_path.is_relative_to(root):
+            return None
+        path = (cwd_path / target).resolve()
+        if not path.is_relative_to(root):
+            return None
+
+        config = Config.load(project_path=root)
+        lookup = replace(config, project_identity=None) if config.project_identity else config
+        # Check both cwd and target, including non-Git projects and a new file's
+        # existing or future parent directory. Nested registrations own their data.
+        root_id = resolve_project(root, lookup, read_only=True).project_id
+        for start in (cwd_path, path if directory or path.is_dir() else path.parent):
+            for candidate in (start, *start.parents):
+                if candidate == root:
+                    break
+                if not candidate.is_relative_to(root):
+                    return None
+                if ((candidate / ".git").exists()
+                        or (candidate / ".cognikernel" / "config.toml").is_file()
+                        or (candidate / ".claude" / "settings.json").is_file()):
+                    return None
+                if candidate.is_dir():
+                    project = resolve_project(candidate, lookup, read_only=True)
+                    if (project.project_id != root_id
+                            and (lookup.projects_dir / f"{project.project_id}.db").is_file()):
+                        return None
+        return root, path
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _pretool(decision: str, *, reason: str | None = None, context: str | None = None) -> None:
@@ -76,25 +136,35 @@ def _pretool(decision: str, *, reason: str | None = None, context: str | None = 
 _HOOK_TIMEOUT_S = 3.0  # per-prompt budget; fail-open on breach
 
 
+def _injection_project(cwd: object) -> str | None:
+    """Use the same project for SessionStart and later prompt handoffs."""
+    from cognikernel.integration.capture_scope import project_allowed, reject_capture
+
+    if not isinstance(cwd, str) or not cwd or not project_allowed(cwd):
+        reject_capture("claude", "invalid_project")
+        return None
+    return os.environ.get("COGNIKERNEL_PROJECT_PATH") or cwd
+
+
 # ── UserPromptSubmit — query-time injection (CK-1) ────────────────────────────
 
 
 def user_prompt_submit_main() -> None:
     """Inject a short memory snippet alongside the user's prompt (CK-1).
 
-    Silence is the default: if nothing clears the relevance gate, print nothing
-    and exit 0 (Claude Code treats no-stdout-on-exit-0 as a pass-through). This
-    runs on every prompt; it must be fast — the embedding model is warmed at
-    SessionStart to amortise cold-load. Flag-gated: exits immediately when
-    query_time_injection is disabled.
+    When enabled, forward any incomplete handoff notice even if no claims
+    match. Otherwise an empty recall stays silent. The hook runs on every
+    prompt, so readiness and retrieval share the same time budget.
     """
     import threading
 
     try:
         payload = _read_payload()
-        cwd = payload.get("cwd", "")
         prompt = payload.get("prompt", "")
-        if not cwd or not prompt:
+        if not prompt:
+            return
+        cwd = _injection_project(payload.get("cwd"))
+        if not cwd:
             return
 
         from cognikernel.config import Config
@@ -144,60 +214,122 @@ def user_prompt_submit_main() -> None:
 # ── SubagentStop — subagent memory capture (CK-4) ─────────────────────────────
 
 
+def _claude_project_allowed(cwd: object) -> bool:
+    from cognikernel.integration.capture_scope import project_allowed
+
+    return (isinstance(cwd, str) and Path(cwd).is_absolute()
+            and Path(cwd).is_dir() and project_allowed(cwd))
+
+
+def _claude_transcript(payload: dict, project: Path, session: str, worker: str | None) -> tuple[Path, str] | None:
+    """Check the exact host-supplied file once. Never search sibling project histories."""
+    from cognikernel.integration.capture_scope import MAX_TRANSCRIPT_BYTES
+
+    field = "agent_transcript_path" if worker else "transcript_path"
+    supplied = payload.get(field)
+    if not isinstance(supplied, str) or not Path(supplied).is_absolute():
+        return None
+    path = Path(supplied).resolve(strict=True)
+    if not path.is_file() or path.stat().st_nlink != 1:
+        return None
+    if worker:
+        if path.name not in (f"{worker}.jsonl", f"agent-{worker}.jsonl") or path.stem == session:
+            return None
+        parent = payload.get("transcript_path")
+        if parent is not None and (not isinstance(parent, str) or not Path(parent).is_absolute()
+                                   or Path(parent).resolve() == path):
+            return None
+    elif path.name != f"{session}.jsonl":
+        return None
+
+    # A host profile can contain unrelated workspaces. Validate the directory
+    # layout and require corroborating project metadata inside that transcript.
+    profile = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    projects = (profile / "projects").resolve()
+    in_profile = path.is_relative_to(projects)
+    if in_profile:
+        parts = path.relative_to(projects).parts
+        if worker:
+            if len(parts) != 4 or parts[1:] != (session, "subagents", f"agent-{worker}.jsonl"):
+                return None
+            if parent is not None and Path(parent).resolve() != projects / parts[0] / f"{session}.jsonl":
+                return None
+        elif len(parts) != 2:
+            return None
+    elif not path.is_relative_to(project):
+        return None
+
+    with path.open("rb") as stream:
+        data = stream.read(MAX_TRANSCRIPT_BYTES + 1)
+    if len(data) > MAX_TRANSCRIPT_BYTES:
+        return None
+    # Preserve the newline normalization used by the original read_text
+    # capture path so a retry of a Windows transcript keeps its digest.
+    raw = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    saw_cwd = saw_message = False
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            return None
+        if "cwd" in record:
+            cwd = record["cwd"]
+            if not isinstance(cwd, str) or not Path(cwd).is_absolute() or Path(cwd).resolve() != project:
+                return None
+            saw_cwd = True
+        if any(record.get(key, session) != session for key in ("sessionId", "session_id", "parentSessionId")):
+            return None
+        if any(record.get(key, worker) != worker for key in ("agentId", "agent_id")):
+            return None
+        if "isSidechain" in record and record["isSidechain"] is not bool(worker):
+            return None
+        if worker and record.get("type") == "assistant" and isinstance(record.get("message"), dict):
+            from cognikernel.integration.swarm import git_revision_change
+
+            content = record["message"].get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if (isinstance(block, dict) and block.get("type") == "tool_use"
+                            and block.get("name") == "Bash" and isinstance(block.get("input"), dict)
+                            and git_revision_change(block["input"].get("command"))):
+                        return None
+        if record.get("type") in ("user", "assistant") and isinstance(record.get("message"), dict):
+            saw_message = True
+    if not saw_message or (in_profile and not saw_cwd):
+        return None
+    return path, raw
+
+
 def subagent_stop_main() -> None:
-    """Capture a subagent transcript into the parent project DB (CK-4, async since I4).
+    """Only a SubagentStop with a distinct child and parent can enqueue worker evidence."""
+    from cognikernel.integration.capture_scope import reject_capture, valid_actor_id
 
-    SubagentStop stdin provides transcript_path (direct JSONL path) and cwd
-    (parent project dir) — no search required. Subagent events land with a
-    capped authority so they cannot override the main agent or the user.
-
-    Gamma post-mortem hardening:
-    - If transcript_path is the MAIN session's JSONL (stem == session_id), skip:
-      the Stop hook owns that transcript. Processing it here under the agent id
-      double-extracts the whole session under a wrong session id and (pre-I4)
-      held the write lock for the entire merge, starving every other writer.
-    - Use the async capture+queue path (session_capture), never the synchronous
-      session_end — a hook must not run a multi-minute merge.
-    - source_type must be one of migration 005's CHECK values. The old value
-      'subagent_transcript' violated the CHECK and was silently dropped by
-      INSERT OR IGNORE, breaking CK-4 storage from day one.
-    """
     try:
         payload = _read_payload()
-        transcript_path = payload.get("transcript_path", "")
-        cwd = payload.get("cwd", "")
-        session_id = payload.get("session_id", "")
-        agent_id = payload.get("agent_id", "")
-
-        if not transcript_path or not cwd:
-            return
-
+        cwd = payload.get("cwd")
+        if not _claude_project_allowed(cwd):
+            return reject_capture("claude", "invalid_project")
         from cognikernel.config import Config
-        config = Config.load(project_path=cwd)
+        project = os.environ.get("COGNIKERNEL_PROJECT_PATH") or cwd
+        config = Config.load(project_path=project)
         if not config.capture_subagents:
             return
-
-        jsonl = Path(transcript_path)
-        if not jsonl.exists():
-            return
-        if session_id and jsonl.stem == session_id:
-            return  # main transcript — the Stop hook owns it
-
-        raw_jsonl = jsonl.read_text(encoding="utf-8", errors="replace")
-        sub_session_id = agent_id or f"subagent_{session_id}"
-
+        session = payload.get("session_id")
+        worker = payload.get("agent_id")
+        if (payload.get("hook_event_name", "SubagentStop") != "SubagentStop"
+                or not valid_actor_id(session) or not valid_actor_id(worker) or session == worker):
+            return reject_capture("claude", "invalid_worker_identity")
+        child = _claude_transcript(payload, Path(cwd).resolve(), session, worker)
+        if child is None:
+            return reject_capture("claude", "invalid_worker_transcript")
+        path, raw = child
         from cognikernel.integration.session import session_capture
-        session_capture(
-            cwd,
-            sub_session_id,
-            raw_jsonl,
-            config=config,
-            evidence_source_type="jsonl_transcript",
-            evidence_source_path=transcript_path,
-        )
-        # No spawn: the long-lived MCP server drains the queued job.
-    except Exception as exc:
-        _log_swallowed("subagent_stop", exc)  # never block subagent teardown
+        session_capture(project, worker, raw, config=config, evidence_source_type="jsonl_transcript",
+                        evidence_source_path=str(path), swarm_parent=session, swarm_cwd=cwd)
+    except Exception:
+        # Exceptions from JSON parsing, paths or storage may contain private data.
+        reject_capture("claude", "worker_capture_failed")
 
 
 # ── PostToolUse:Grep — cache grep results (CK-3a) ─────────────────────────────
@@ -215,8 +347,7 @@ def posttool_grep_main() -> None:
         return
     tool_input = payload.get("tool_input", {})
     pattern = tool_input.get("pattern", "")
-    cwd = payload.get("cwd", "")
-    if not pattern or not cwd:
+    if not pattern:
         return
     path_filter = tool_input.get("path", "") or ""
     glob_filter = tool_input.get("glob", "") or ""
@@ -231,10 +362,15 @@ def posttool_grep_main() -> None:
 
         # Project-aware load (M5): grep_cache_enabled is documented as a
         # per-project key; loading only the global file made the overlay dead.
-        cfg = Config.load(project_path=cwd)
+        scope = _tool_scope(payload, path_filter, directory=True)
+        if scope is None:
+            return
+        project_root, path = scope
+        path_filter = path.relative_to(project_root).as_posix() if path != project_root else ""
+        cfg = Config.load(project_path=project_root)
         if not cfg.grep_cache_enabled:
             return
-        project_id = resolve_project_id(cwd, cfg)
+        project_id = resolve_project_id(project_root, cfg)
         db_path = get_db_path(cfg, project_id)
         if not db_path.exists():
             return
@@ -249,11 +385,13 @@ def posttool_grep_main() -> None:
 
 
 def session_start_main() -> None:
+    from cognikernel.integration.capture_scope import reject_capture
+
     try:
         payload = _read_payload()
         if payload.get("source", "") not in _REINJECT_SOURCES:
             return
-        cwd = payload.get("cwd", "")
+        cwd = _injection_project(payload.get("cwd"))
         if not cwd:
             return
 
@@ -265,8 +403,8 @@ def session_start_main() -> None:
         try:
             from cognikernel.integration.codex_sync import sync_codex_rollouts
             sync_codex_rollouts(cwd)
-        except Exception as exc:
-            _log_swallowed("session_start.codex_sync", exc)
+        except Exception:
+            reject_capture("codex", "session_start_sync_failed")
 
         from cognikernel.integration.session_start import handle_session_start
         context = handle_session_start(cwd, session_id=payload.get("session_id") or None)
@@ -306,8 +444,8 @@ def session_start_main() -> None:
                         backfill_embeddings(_conn, _pid)
         except Exception:
             pass
-    except Exception as exc:
-        _log_swallowed("session_start", exc)  # never block Claude
+    except Exception:
+        reject_capture("claude", "session_start_failed")
 
 
 # ── PreToolUse (Read gate + optional Grep cache) ──────────────────────────────
@@ -345,7 +483,6 @@ def _pretool_read(payload: dict) -> None:
     tool_input = payload.get("tool_input", {})
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     if not file_path:
         _pretool("allow")
         return
@@ -358,9 +495,12 @@ def _pretool_read(payload: dict) -> None:
         from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
         from cognikernel.storage.migrations import run_migrations
 
-        project_root = _find_project_root(Path(file_path))
-        if project_root is None:
-            project_root = Path(cwd) if cwd else Path(file_path).parent
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
+            _pretool("allow")
+            return
+        project_root, target = scope
+        file_path = str(target)
 
         config = Config.load(project_path=project_root)
         project_id = resolve_project_id(str(project_root), config)
@@ -419,7 +559,6 @@ def _pretool_edit(payload: dict) -> None:
     tool_input = payload.get("tool_input", {}) or {}
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     diff_text = _edit_diff_text(tool_name, tool_input)
     if not diff_text.strip():
         _pretool("allow")
@@ -428,14 +567,12 @@ def _pretool_edit(payload: dict) -> None:
         from cognikernel.config import Config
         from cognikernel.integration.query import surface_prohibitions_for_edit
 
-        project_root = _find_project_root(Path(file_path)) if file_path else None
-        if project_root is None:
-            project_root = Path(cwd) if cwd else (
-                Path(file_path).parent if file_path else None
-            )
-        if project_root is None:
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
             _pretool("allow")
             return
+        project_root, target = scope
+        file_path = str(target) if file_path else ""
         config = Config.load(project_path=project_root)
         context = surface_prohibitions_for_edit(
             str(project_root),
@@ -470,11 +607,17 @@ def _pretool_grep(payload: dict) -> None:
 
         # Project-aware load (M5): must see the same overlay the PostToolUse
         # storage path sees, or the cache is written but never served.
-        cfg = Config.load(project_path=cwd)
+        scope = _tool_scope(payload, path_filter, directory=True)
+        if scope is None:
+            _pretool("allow")
+            return
+        project_root, path = scope
+        path_filter = path.relative_to(project_root).as_posix() if path != project_root else ""
+        cfg = Config.load(project_path=project_root)
         if not cfg.grep_cache_enabled:
             _pretool("allow")
             return
-        project_id = resolve_project_id(cwd, cfg)
+        project_id = resolve_project_id(project_root, cfg)
         db_path = get_db_path(cfg, project_id)
         if not db_path.exists():
             _pretool("allow")
@@ -507,11 +650,11 @@ def posttool_main() -> None:
     session_id = payload.get("session_id", "")
     if not file_path:
         return
-    abs_path = Path(file_path).resolve()
-    if not abs_path.exists():
+    scope = _tool_scope(payload, file_path)
+    if scope is None:
         return
-    project_path = _find_project_root(abs_path)
-    if project_path is None:
+    project_path, abs_path = scope
+    if not abs_path.exists():
         return
     try:
         from cognikernel.config import Config
@@ -557,7 +700,6 @@ def posttool_read_main() -> None:
     tool_input = payload.get("tool_input", {})
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     if not file_path or not session_id:
         return
     if _is_partial_read(tool_input):
@@ -570,9 +712,11 @@ def posttool_read_main() -> None:
         from cognikernel.storage.migrations import run_migrations
         from cognikernel.utils.paths import canonicalize_path
 
-        project_root = _find_project_root(Path(file_path))
-        if project_root is None:
-            project_root = Path(cwd) if cwd else Path(file_path).parent
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
+            return
+        project_root, target = scope
+        file_path = str(target)
         config = Config.load(project_path=project_root)
         project_id = resolve_project_id(str(project_root), config)
         db_path = get_db_path(config, project_id)
@@ -625,37 +769,31 @@ def _capture_head_sha(project_dir: str) -> str:
         if result.returncode == 0 and result.stdout.strip():
             return result.stdout.strip()
         return ""
-    except Exception as exc:
-        _warn(f"cognikernel hook-stop: git rev-parse HEAD failed unexpectedly "
-              f"(captured_at_sha will be missing for this session): {exc}")
+    except Exception:
+        _warn("cognikernel hook-stop: git rev-parse HEAD failed unexpectedly "
+              "(captured_at_sha will be missing for this session)")
         return ""
 
 
 def stop_main() -> None:
-    payload = _read_payload()
-    session_id = payload.get("session_id", "")
-    project_dir = payload.get("cwd", payload.get("project_dir", ""))
-    if not session_id:
-        _warn("cognikernel hook-stop: no session_id in payload — skipping extraction")
-        return
-    if not project_dir:
-        _warn("cognikernel hook-stop: no cwd/project_dir in payload — skipping extraction")
-        return
+    from cognikernel.integration.capture_scope import reject_capture, valid_actor_id
 
-    claude_projects = Path.home() / ".claude" / "projects"
-    project_path = Path(project_dir).resolve()
-    jsonl_path: Path | None = None
     try:
-        for candidate_dir in claude_projects.iterdir():
-            candidate = candidate_dir / f"{session_id}.jsonl"
-            if candidate.exists():
-                jsonl_path = candidate
-                break
+        payload = _read_payload()
+        session_id = payload.get("session_id")
+        project_dir = payload.get("cwd")
+        if not _claude_project_allowed(project_dir):
+            return reject_capture("claude", "invalid_project")
+        if (payload.get("hook_event_name", "Stop") != "Stop" or not valid_actor_id(session_id)
+                or payload.get("agent_id") is not None or payload.get("agent_transcript_path") is not None):
+            return reject_capture("claude", "invalid_parent_identity")
+        project_path = Path(project_dir).resolve()
+        transcript = _claude_transcript(payload, project_path, session_id, None)
+        if transcript is None:
+            return reject_capture("claude", "invalid_parent_transcript")
+        jsonl_path, raw = transcript
     except Exception:
-        pass
-    if jsonl_path is None:
-        _warn(f"cognikernel hook-stop: JSONL not found for session {session_id} — skipping")
-        return
+        return reject_capture("claude", "parent_capture_failed")
 
     git_diff_content = ""
     try:
@@ -675,7 +813,8 @@ def stop_main() -> None:
     # encoders between jobs; a Stop-hook drain would cold-load them on every turn.
     cmd = [
         sys.executable, "-m", "cognikernel", "capture",
-        str(project_path), str(jsonl_path), "--auto-session-id", "--no-spawn",
+        os.environ.get("COGNIKERNEL_PROJECT_PATH") or str(project_path),
+        str(jsonl_path), "--stdin", "--session-id", session_id, "--no-spawn",
     ]
     if head_sha:
         cmd += ["--head-sha", head_sha]
@@ -691,15 +830,15 @@ def stop_main() -> None:
         except Exception:
             git_diff_file = None
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        # Pass the validated snapshot. The host may append to or replace the
+        # transcript before the bounded capture subprocess starts.
+        result = subprocess.run(cmd, input=raw.encode("utf-8"), capture_output=True, timeout=15)
         if result.returncode != 0:
-            _warn(f"cognikernel hook-stop: capture failed (rc={result.returncode}): {result.stderr[:300]}")
-        else:
-            _warn(f"cognikernel hook-stop: captured session {session_id} → {result.stdout.strip()[:200]}")
+            reject_capture("claude", "parent_capture_failed")
     except subprocess.TimeoutExpired:
-        _warn("cognikernel hook-stop: capture timed out after 15s — jobs stay queued for the next drain")
-    except Exception as exc:
-        _warn(f"cognikernel hook-stop: unexpected error: {exc}")
+        reject_capture("claude", "parent_capture_timeout")
+    except Exception:
+        reject_capture("claude", "parent_capture_failed")
     finally:
         if git_diff_file is not None:
             try:

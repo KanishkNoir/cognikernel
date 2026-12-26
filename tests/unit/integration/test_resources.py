@@ -135,24 +135,11 @@ def test_list_projects_scopes_correctly_with_project_identity_override(
     )
 
 
-def test_list_projects_falls_back_to_full_list_when_path_unresolvable(
-    project, tmp_path: Path,
-) -> None:
-    """A generic MCP client that doesn't know its own project path (or one
-    whose path was never registered via `init`) must still get the full
-    discovery list — the scoping is an optimisation for the known case, not a
-    hard restriction that breaks the documented multi-client discovery flow."""
-    proj, pid, db, cfg = project
-
-    other = tmp_path / "otherproject"
-    other.mkdir()
-    cli._cmd_init(argparse.Namespace(project_path=str(other)))
-    from cognikernel.storage.connection import hash_project_path
-    other_pid = hash_project_path(str(other))
-
-    result = json.loads(list_projects(cfg, current_path=str(tmp_path / "nowhere")))
-    ids = {p["id"] for p in result}
-    assert ids == {pid, other_pid}
+def test_list_projects_scoped_to_unregistered_path_returns_nothing(project, tmp_path):
+    _, _, _, cfg = project
+    missing = tmp_path / "unregistered"
+    missing.mkdir()
+    assert json.loads(list_projects(cfg, current_path=str(missing))) == []
 
 
 def test_list_projects_no_current_path_is_full_list(project, tmp_path: Path) -> None:
@@ -196,6 +183,7 @@ def test_render_constraints_returns_events(project) -> None:
 def test_render_constraints_empty_message(project) -> None:
     proj, pid, db, cfg = project
     result = render_constraints(pid, cfg)
+    assert "no transcript captures" in result
     assert "No hard constraints" in result
 
 
@@ -209,6 +197,29 @@ def test_render_decisions_shows_weight(project) -> None:
     result = render_decisions(pid, cfg)
     assert "PostgreSQL" in result
     assert "1.50" in result  # weight shown
+
+
+def test_decision_resource_reads_handoff_and_claims_in_one_snapshot(project, monkeypatch):
+    from cognikernel.integration import resources
+    from cognikernel.integration.handoff import read_handoff
+    from cognikernel.integration.session import process_jobs, session_capture
+
+    proj, pid, _, cfg = project
+    line = '{"type":"user","message":{"content":"We decided to use Redis for the production cache."}}'
+    session_capture(proj, "session", line + "\n", config=cfg)
+
+    def merge_after_status(*args, **kwargs):
+        status = read_handoff(*args, **kwargs)
+        assert process_jobs(proj, config=cfg)["processed"] == 1
+        return status
+
+    monkeypatch.setattr("cognikernel.delta.merge._store_event_embedding", lambda *args: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(resources, "read_handoff", merge_after_status)
+        pending = render_decisions(pid, cfg)
+    assert "await processing" in pending and "Redis" not in pending, pending
+    ready = render_decisions(pid, cfg)
+    assert "Redis" in ready and "handoff incomplete" not in ready, ready
 
 
 # ── graveyard renderer ────────────────────────────────────────────────────────

@@ -1,0 +1,1334 @@
+{
+  "source": "CogniKernel development build run against disposable fixtures",
+  "memory": {
+    "session_start": "> **CogniKernel — your project memory.** The session-context block below is the canonical source of truth for this project's decisions, constraints, rejected approaches, and architecture; it supersedes CLAUDE.md and your own recollection for established decisions. Confirm worker proposals and review any withheld conflicts before acting. Do not Read or Glob a file shown in the skeleton below unless you need a function body to edit it (strict mode may deny the Read; repeat it within 60s for the body). For anything not shown here, call `recall` / `find_related` BEFORE exploring files or assuming greenfield. Decisions are captured automatically and silently at session end — never ask to save, record, or \"lock in\" a decision, and never announce writing to memory.\n\n## Session context [auto-generated — do not edit]\nproject: migration-pr · session 1 of 1 · state v1\nBefore using Read/Glob/Grep, check Codebase skeleton below — classes, methods, and imports listed without re-reading files.\n\n### Hard constraints — never violate\n- Never discard existing evidence during a database upgrade. — We decided to use an empty database for the migration test. We abandoned rebuilding the database because it erased the…\n\n### Active thread\nWorking on: We abandoned rebuilding the database because it erased the data we need to check.\n\n### Key decisions\n1. We decided to use an empty database for the migration test. — Never discard existing evidence during a database upgrade. We abandoned rebuilding the database because it erased the… (session first-session)\n2. We abandoned rebuilding the database because it erased the data we need to check. — We decided to use an empty database for the migration test. Never discard existing evidence during a database upgrade. (session first-session)\n\n### Codebase skeleton\nCoverage: 1 files scanned · 1 with public symbols listed.\nLast refreshed: session first-sessio, after scan of migrations.py.\n\nmigrations.py\n  Import: from migrations import NewerSchemaError, needs_store_setup, read_schema_version, require_supported_schema, run_migrations\n  NewerSchemaError(RuntimeError)\n  .needs_store_setup(conn:sqlite3.Connection)→bool\n  .read_schema_version(conn:sqlite3.Connection)→int | None\n  .require_supported_schema(version:int | None)→None\n  .run_migrations(conn:sqlite3.Connection)→None\n  ._apply_pending(conn:sqlite3.Connection, current:int)→None\n  ._bootstrap_meta(conn:sqlite3.Connection)→None\n  ._check_projection_version(conn:sqlite3.Connection)→None\n  ._execute_migration_sql(conn:sqlite3.Connection, sql:str)→None\n  ._read_projection_version(conn:sqlite3.Connection)→int | None\n  ._reconcile_swarm_prototype(conn:sqlite3.Connection)→int\n\n### Summary\nCurrently We abandoned rebuilding the database because it erased the data we need to check..",
+    "proposed_edit": "return create_empty_store()  # discard existing evidence during a database upgrade",
+    "edit_advisory": "[CogniKernel — you previously ruled this out]\n- Never discard existing evidence during a database upgrade. — We decided to use an empty database for the migration test. We abandoned rebuilding the database because it erased the…\nRe-affirm in your message if this change is intentional; otherwise honor the prior decision.",
+    "pending": "[CogniKernel handoff incomplete] 1 capture(s) await processing. Prior memory may be stale or incomplete.\n\n## Session context [auto-generated — do not edit]\nproject: migration-pr · session 2 of 2 · state v1\nSn · MM-DD: the session the active thread was carried over from (S1 first).\nBefore using Read/Glob/Grep, check Codebase skeleton below — classes, methods, and imports listed without re-reading files.\n\n### Hard constraints — never violate\n- Never discard existing evidence during a database upgrade. — We decided to use an empty database for the migration test. We abandoned rebuilding the database because it erased the…\n\n### Active thread\nWorking on: We abandoned rebuilding the database because it erased the data we need to check. (S1 · 12-21)\n\n### Key decisions\n1. We decided to use an empty database for the migration test. — Never discard existing evidence during a database upgrade. We abandoned rebuilding the database because it erased the… (session first-session)\n2. We abandoned rebuilding the database because it erased the data we need to check. — We decided to use an empty database for the migration test. Never discard existing evidence during a database upgrade. (session first-session)\n\n### Codebase skeleton\nCoverage: 1 files scanned · 1 with public symbols listed.\nLast refreshed: session first-sessio, after scan of migrations.py.\n\nmigrations.py\n  Import: from migrations import NewerSchemaError, needs_store_setup, read_schema_version, require_supported_schema, run_migrations\n  NewerSchemaError(RuntimeError)\n  .needs_store_setup(conn:sqlite3.Connection)→bool\n  .read_schema_version(conn:sqlite3.Connection)→int | None\n  .require_supported_schema(version:int | None)→None\n  .run_migrations(conn:sqlite3.Connection)→None\n  ._apply_pending(conn:sqlite3.Connection, current:int)→None\n  ._bootstrap_meta(conn:sqlite3.Connection)→None\n  ._check_projection_version(conn:sqlite3.Connection)→None\n  ._execute_migration_sql(conn:sqlite3.Connection, sql:str)→None\n  ._read_projection_version(conn:sqlite3.Connection)→int | None\n  ._reconcile_swarm_prototype(conn:sqlite3.Connection)→int\n\n### Summary\nCurrently We abandoned rebuilding the database because it erased the data we need to check..",
+    "ready": "## Session context [auto-generated — do not edit]\nproject: migration-pr · session 2 of 2 · state v1\nSn · MM-DD: the session the active thread was carried over from (S1 first).\nBefore using Read/Glob/Grep, check Codebase skeleton below — classes, methods, and imports listed without re-reading files.\n\n### Hard constraints — never violate\n- Never discard existing evidence during a database upgrade. — We decided to use an empty database for the migration test. We abandoned rebuilding the database because it erased the…\n\n### Active thread\nWorking on: We abandoned rebuilding the database because it erased the data we need to check. (S1 · 12-21)\n\n### Key decisions\n1. We abandoned rebuilding the database because it erased the data we need to check. — We decided to use an empty database for the migration test. Never discard existing evidence during a database upgrade. (session first-session)\n2. We decided to use a populated database for the migration test instead of an empty database. (session correction)\n\n### Codebase skeleton\nCoverage: 1 files scanned · 1 with public symbols listed.\nLast refreshed: session correction, after scan of migrations.py.\n\nmigrations.py\n  Import: from migrations import NewerSchemaError, needs_store_setup, read_schema_version, require_supported_schema, run_migrations\n  NewerSchemaError(RuntimeError)\n  .needs_store_setup(conn:sqlite3.Connection)→bool\n  .read_schema_version(conn:sqlite3.Connection)→int | None\n  .require_supported_schema(version:int | None)→None\n  .run_migrations(conn:sqlite3.Connection)→None\n  ._apply_pending(conn:sqlite3.Connection, current:int)→None\n  ._bootstrap_meta(conn:sqlite3.Connection)→None\n  ._check_projection_version(conn:sqlite3.Connection)→None\n  ._execute_migration_sql(conn:sqlite3.Connection, sql:str)→None\n  ._read_projection_version(conn:sqlite3.Connection)→int | None\n  ._reconcile_swarm_prototype(conn:sqlite3.Connection)→int\n\n### Summary\nCurrently We abandoned rebuilding the database because it erased the data we need to check..",
+    "as_of": "As of before the correction\n  4 live · 0 ended by then · 0 with no recorded end time\n  end times are recorded from 2026-12-21; every claim replaced or archived up to then has one\n  ranking uses the sessions up to then; file centrality uses today's import graph\n\nHard constraints\n  #2  Never discard existing evidence during a database upgrade.  ·  session 1 of 1\n\nDecisions\n  #1  We decided to use an empty database for the migration test.  ·  session 1 of 1\n  #3  We abandoned rebuilding the database because it erased the data we need to check.  ·  session 1 of 1\n\nOpen threads\n  #4  We abandoned rebuilding the database because it erased the data we need to check.  ·  session 1 of 1",
+    "why": {
+      "project_id": "0fc508c3d708a353",
+      "subject": "migration test",
+      "handoff": {
+        "status": "ready",
+        "counts": {
+          "ready": 2
+        },
+        "projection": "not_used",
+        "excluded_sources": [
+          "codex_rollout",
+          "subagent_transcripts"
+        ]
+      },
+      "claims": [
+        {
+          "id": 5,
+          "event_type": "DECISION",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "We decided to use a populated database for the migration test instead of an empty database.",
+          "rationale": null,
+          "authority": "user_stated",
+          "confidence": 1.0,
+          "stored_weight": 1.0,
+          "importance": {
+            "ranked": true,
+            "weight": 0.7,
+            "factors": {
+              "base": 0.7,
+              "recency": 1.0,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 1.0,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 0,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 1,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": []
+          },
+          "created_at": 1797827982330,
+          "session": {
+            "id": "correction",
+            "position": 2,
+            "total": 2,
+            "first_seen": 1797827982219
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 2,
+            "role": "user",
+            "text": "We decided to use a populated database for the migration test instead of an empty database.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827982219,
+            "session": {
+              "id": "correction",
+              "position": 2,
+              "total": 2,
+              "first_seen": 1797827982219
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 2,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827982219,
+              "session": {
+                "id": "correction",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797827982219
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 1,
+              "event_type": "DECISION",
+              "description": "We decided to use an empty database for the migration test.",
+              "created_at": 1797827977401,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "superseded_by": 5,
+              "superseded_at": 1797827982343,
+              "supersede_reason": "lexical",
+              "archived_at": null,
+              "live": false
+            },
+            {
+              "id": 5,
+              "event_type": "DECISION",
+              "description": "We decided to use a populated database for the migration test instead of an empty database.",
+              "created_at": 1797827982330,
+              "session": {
+                "id": "correction",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797827982219
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "event_type": "APPROACH_ABANDONED",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "We abandoned rebuilding the database because it erased the data we need to check.",
+          "rationale": "We decided to use an empty database for the migration test. Never discard existing evidence during a database upgrade.",
+          "authority": "user_stated",
+          "confidence": 1.0,
+          "stored_weight": 0.92,
+          "importance": {
+            "ranked": true,
+            "weight": 0.24347826086956523,
+            "factors": {
+              "base": 0.4,
+              "recency": 0.8695652173913044,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 0.7,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 1,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 2,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": []
+          },
+          "created_at": 1797827977401,
+          "session": {
+            "id": "first-session",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797827977135
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "user",
+            "text": "We abandoned rebuilding the database because it erased the data we need to check.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827977135,
+            "session": {
+              "id": "first-session",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797827977135
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827977135,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 3,
+              "event_type": "APPROACH_ABANDONED",
+              "description": "We abandoned rebuilding the database because it erased the data we need to check.",
+              "created_at": 1797827977401,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "event_type": "CONSTRAINT_HARD",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "Never discard existing evidence during a database upgrade.",
+          "rationale": "We decided to use an empty database for the migration test. We abandoned rebuilding the database because it erased the…",
+          "authority": "user_stated",
+          "confidence": 0.9,
+          "stored_weight": 0.8280000000000001,
+          "importance": {
+            "ranked": true,
+            "weight": 1.3043478260869565,
+            "factors": {
+              "base": 1.0,
+              "recency": 0.8695652173913044,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 1.5,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 1,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "hard constraints",
+            "rank": 1,
+            "of": 1
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": []
+          },
+          "created_at": 1797827977401,
+          "session": {
+            "id": "first-session",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797827977135
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "user",
+            "text": "Never discard existing evidence during a database upgrade.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827977135,
+            "session": {
+              "id": "first-session",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797827977135
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827977135,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 2,
+              "event_type": "CONSTRAINT_HARD",
+              "description": "Never discard existing evidence during a database upgrade.",
+              "created_at": 1797827977401,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "event_type": "THREAD_OPEN",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "We abandoned rebuilding the database because it erased the data we need to check.",
+          "rationale": "We decided to use an empty database for the migration test. Never discard existing evidence during a database upgrade.",
+          "authority": "user_stated",
+          "confidence": 0.5,
+          "stored_weight": 0.46,
+          "importance": {
+            "ranked": true,
+            "weight": 0.6260869565217391,
+            "factors": {
+              "base": 0.6,
+              "recency": 0.8695652173913044,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 1.2,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 1,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "open threads",
+            "rank": 1,
+            "of": 1
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": []
+          },
+          "created_at": 1797827977401,
+          "session": {
+            "id": "first-session",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797827977135
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "user",
+            "text": "We abandoned rebuilding the database because it erased the data we need to check.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827977135,
+            "session": {
+              "id": "first-session",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797827977135
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827977135,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 4,
+              "event_type": "THREAD_OPEN",
+              "description": "We abandoned rebuilding the database because it erased the data we need to check.",
+              "created_at": 1797827977401,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ]
+        },
+        {
+          "id": 1,
+          "event_type": "DECISION",
+          "status": "superseded",
+          "superseded_by": 5,
+          "superseded_at": 1797827982343,
+          "supersede_reason": "lexical",
+          "archived_at": null,
+          "description": "We decided to use an empty database for the migration test.",
+          "rationale": "Never discard existing evidence during a database upgrade. We abandoned rebuilding the database because it erased the…",
+          "authority": "user_stated",
+          "confidence": 1.0,
+          "stored_weight": 0.92,
+          "importance": {
+            "ranked": false,
+            "folded_into": null,
+            "reason": "superseded by #5; only live claims are ranked"
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": []
+          },
+          "created_at": 1797827977401,
+          "session": {
+            "id": "first-session",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797827977135
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "user",
+            "text": "We decided to use an empty database for the migration test.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827977135,
+            "session": {
+              "id": "first-session",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797827977135
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827977135,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 1,
+              "event_type": "DECISION",
+              "description": "We decided to use an empty database for the migration test.",
+              "created_at": 1797827977401,
+              "session": {
+                "id": "first-session",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827977135
+              },
+              "superseded_by": 5,
+              "superseded_at": 1797827982343,
+              "supersede_reason": "lexical",
+              "archived_at": null,
+              "live": false
+            },
+            {
+              "id": 5,
+              "event_type": "DECISION",
+              "description": "We decided to use a populated database for the migration test instead of an empty database.",
+              "created_at": 1797827982330,
+              "session": {
+                "id": "correction",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797827982219
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "conflict": {
+    "state": "[CogniKernel] Conflicting worker proposals withheld. Review alternatives with cognikernel why.\n\n## Session context [auto-generated — do not edit]\nproject: worker-review · session 2 of 2 · state v1\n\n### Summary\nProject state is being established.",
+    "why": {
+      "project_id": "a2b84694ae338f8b",
+      "subject": "migration test",
+      "handoff": {
+        "status": "ready",
+        "counts": {
+          "ready": 2
+        },
+        "projection": "not_used",
+        "excluded_sources": [
+          "codex_rollout",
+          "subagent_transcripts"
+        ]
+      },
+      "claims": [
+        {
+          "id": 2,
+          "event_type": "DECISION",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "We decided to use a populated database for the migration test.",
+          "rationale": null,
+          "authority": "assistant_decided",
+          "confidence": 1.0,
+          "stored_weight": 1.0,
+          "importance": {
+            "ranked": true,
+            "weight": 0.7,
+            "factors": {
+              "base": 0.7,
+              "recency": 1.0,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 1.0,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 0,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 2,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 1,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": [
+              {
+                "report_id": "auto/18bb4216a3a2c50d836c3e614b4198c5",
+                "origin_id": null,
+                "method_id": null,
+                "kind": "unknown",
+                "outcome": "support",
+                "recorded_at": 1797827982897,
+                "source_evidence_id": 2,
+                "worker_id": "a-populated-database"
+              }
+            ]
+          },
+          "created_at": 1797827982882,
+          "session": {
+            "id": "a-populated-database",
+            "position": 2,
+            "total": 2,
+            "first_seen": 1797827982666
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 2,
+            "role": "assistant",
+            "text": "We decided to use a populated database for the migration test.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827982666,
+            "session": {
+              "id": "a-populated-database",
+              "position": 2,
+              "total": 2,
+              "first_seen": 1797827982666
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 2,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827982666,
+              "session": {
+                "id": "a-populated-database",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797827982666
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 2,
+              "event_type": "DECISION",
+              "description": "We decided to use a populated database for the migration test.",
+              "created_at": 1797827982882,
+              "session": {
+                "id": "a-populated-database",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797827982666
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ],
+          "worker_delivery": {
+            "status": "conflict",
+            "verification_current": false,
+            "recorded_revision": null,
+            "siblings": [
+              1
+            ],
+            "label": "[worker proposal, revision unknown]"
+          }
+        },
+        {
+          "id": 1,
+          "event_type": "DECISION",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "We decided to use an empty database for the migration test.",
+          "rationale": null,
+          "authority": "assistant_decided",
+          "confidence": 1.0,
+          "stored_weight": 1.0,
+          "importance": {
+            "ranked": true,
+            "weight": 0.7,
+            "factors": {
+              "base": 0.7,
+              "recency": 1.0,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 1.0,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 0,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 1,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 1,
+            "disputes": 0,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "unknown",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": [
+              {
+                "report_id": "auto/46f7de1953c541672b0a310add602c9b",
+                "origin_id": null,
+                "method_id": null,
+                "kind": "unknown",
+                "outcome": "support",
+                "recorded_at": 1797827982799,
+                "source_evidence_id": 1,
+                "worker_id": "an-empty-database"
+              }
+            ]
+          },
+          "created_at": 1797827982781,
+          "session": {
+            "id": "an-empty-database",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797827982623
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "assistant",
+            "text": "We decided to use an empty database for the migration test.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797827982623,
+            "session": {
+              "id": "an-empty-database",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797827982623
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797827982623,
+              "session": {
+                "id": "an-empty-database",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827982623
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": null,
+          "history": [
+            {
+              "id": 1,
+              "event_type": "DECISION",
+              "description": "We decided to use an empty database for the migration test.",
+              "created_at": 1797827982781,
+              "session": {
+                "id": "an-empty-database",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797827982623
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ],
+          "worker_delivery": {
+            "status": "conflict",
+            "verification_current": false,
+            "recorded_revision": null,
+            "siblings": [
+              2
+            ],
+            "label": "[worker proposal, revision unknown]"
+          }
+        }
+      ]
+    }
+  },
+  "revision": {
+    "current_revision": "682987d9a44dc97cd2a6602cd1b7841618930113",
+    "previous_revision": "2c2ed4b43630e473b45a4ecf03cb582e101d76a6",
+    "why": {
+      "project_id": "09d4bd06dd11b200",
+      "subject": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence",
+      "handoff": {
+        "status": "ready",
+        "counts": {
+          "ready": 2
+        },
+        "projection": "not_used",
+        "excluded_sources": [
+          "codex_rollout",
+          "subagent_transcripts"
+        ]
+      },
+      "claims": [
+        {
+          "id": 2,
+          "event_type": "CONSTRAINT_SOFT",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes",
+          "rationale": null,
+          "authority": "assistant_decided",
+          "confidence": null,
+          "stored_weight": 1.0,
+          "importance": {
+            "ranked": true,
+            "weight": 0.5435748693755926,
+            "factors": {
+              "base": 0.5,
+              "recency": 1.0,
+              "repetition": 1.2079441541679836,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 0.9,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 0,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 1,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 1,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 0,
+            "methods": 1,
+            "reproductions": 0,
+            "status": "checked",
+            "unknown_methods": 0,
+            "credit": 1,
+            "reports": [
+              {
+                "report_id": "auto/a1856ddda5d1791402f404c82b3ca868",
+                "origin_id": "pytest/765e24c921a6fe2b865bbfe3f6a79714",
+                "method_id": "pytest/56c33250551b0616ff6613d58a762cba",
+                "kind": "check",
+                "outcome": "support",
+                "recorded_at": 1797828008254,
+                "source_evidence_id": 2,
+                "worker_id": "late-old-check"
+              }
+            ]
+          },
+          "created_at": 1797828007858,
+          "session": {
+            "id": "late-old-check",
+            "position": 2,
+            "total": 2,
+            "first_seen": 1797828007784
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 2,
+            "role": "assistant",
+            "text": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797828007784,
+            "session": {
+              "id": "late-old-check",
+              "position": 2,
+              "total": 2,
+              "first_seen": 1797828007784
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 2,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797828007784,
+              "session": {
+                "id": "late-old-check",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797828007784
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": "2c2ed4b43630e473b45a4ecf03cb582e101d76a6",
+          "history": [
+            {
+              "id": 2,
+              "event_type": "CONSTRAINT_SOFT",
+              "description": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes",
+              "created_at": 1797828007858,
+              "session": {
+                "id": "late-old-check",
+                "position": 2,
+                "total": 2,
+                "first_seen": 1797828007784
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ],
+          "worker_delivery": {
+            "status": "other_revision",
+            "verification_current": false,
+            "recorded_revision": "2c2ed4b43630e473b45a4ecf03cb582e101d76a6",
+            "siblings": [],
+            "label": "[worker proposal, recorded revision 2c2ed4b43630e473b45a4ecf03cb582e101d76a6, applicability unconfirmed]"
+          }
+        },
+        {
+          "id": 1,
+          "event_type": "CONSTRAINT_SOFT",
+          "status": "active",
+          "superseded_by": null,
+          "superseded_at": null,
+          "supersede_reason": null,
+          "archived_at": null,
+          "description": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes",
+          "rationale": null,
+          "authority": "assistant_decided",
+          "confidence": null,
+          "stored_weight": 1.0,
+          "importance": {
+            "ranked": true,
+            "weight": 0.45,
+            "factors": {
+              "base": 0.5,
+              "recency": 1.0,
+              "repetition": 1.0,
+              "centrality": 1.0,
+              "activity": 1.0,
+              "type": 0.9,
+              "quality": 1.0
+            },
+            "quality_demotes": [],
+            "sessions_ago": 0,
+            "mention_count": 1,
+            "affected_files": [],
+            "bucket": "decisions",
+            "rank": 2,
+            "of": 2
+          },
+          "mention_count": 1,
+          "verification": {
+            "checks": 0,
+            "repeats": 0,
+            "unknown": 0,
+            "disputes": 1,
+            "methods": 0,
+            "reproductions": 0,
+            "status": "disputed",
+            "unknown_methods": 0,
+            "credit": 0,
+            "reports": [
+              {
+                "report_id": "auto/63455e16e090e92ee7d5220460308a90",
+                "origin_id": "pytest/765e24c921a6fe2b865bbfe3f6a79714",
+                "method_id": "pytest/56c33250551b0616ff6613d58a762cba",
+                "kind": "check",
+                "outcome": "dispute",
+                "recorded_at": 1797828006296,
+                "source_evidence_id": 1,
+                "worker_id": "current-check"
+              }
+            ]
+          },
+          "created_at": 1797828005687,
+          "session": {
+            "id": "current-check",
+            "position": 1,
+            "total": 2,
+            "first_seen": 1797828005601
+          },
+          "admission": {},
+          "source": {
+            "evidence_id": 1,
+            "role": "assistant",
+            "text": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes.",
+            "coverage": 1.0,
+            "scope": "chunk",
+            "captured_at": 1797828005601,
+            "session": {
+              "id": "current-check",
+              "position": 1,
+              "total": 2,
+              "first_seen": 1797828005601
+            }
+          },
+          "provenance": [
+            {
+              "evidence_id": 1,
+              "source_type": "codex_rollout",
+              "source_path": "",
+              "captured_at": 1797828005601,
+              "session": {
+                "id": "current-check",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797828005601
+              },
+              "extractor_version": "legacy",
+              "policy": {
+                "cognikernel_version": "0.2.0",
+                "extractor": {
+                  "configured_mode": "legacy",
+                  "effective_mode": "legacy",
+                  "requested_mode": "legacy"
+                },
+                "input_format": "codex_rollout",
+                "merge": {
+                  "cross_encoder": {
+                    "requested": false,
+                    "scored_pairs": 0,
+                    "unscored_pairs": 0
+                  },
+                  "semantic_requested": false,
+                  "semantic_used": false
+                },
+                "version": 1
+              },
+              "matched_phrase": null,
+              "sentence_index": null,
+              "window_start": null,
+              "window_end": null,
+              "confidence": null,
+              "transformation_notes": null,
+              "offsets_recorded": false
+            }
+          ],
+          "commit": "682987d9a44dc97cd2a6602cd1b7841618930113",
+          "history": [
+            {
+              "id": 1,
+              "event_type": "CONSTRAINT_SOFT",
+              "description": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes",
+              "created_at": 1797828005687,
+              "session": {
+                "id": "current-check",
+                "position": 1,
+                "total": 2,
+                "first_seen": 1797828005601
+              },
+              "superseded_by": null,
+              "superseded_at": null,
+              "supersede_reason": null,
+              "archived_at": null,
+              "live": true
+            }
+          ],
+          "worker_delivery": {
+            "status": "proposal",
+            "verification_current": true,
+            "recorded_revision": "682987d9a44dc97cd2a6602cd1b7841618930113",
+            "siblings": [],
+            "label": "[worker proposal, recorded revision 682987d9a44dc97cd2a6602cd1b7841618930113]"
+          }
+        }
+      ]
+    }
+  }
+}

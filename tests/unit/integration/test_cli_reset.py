@@ -49,6 +49,14 @@ def test_reset_clears_project_state_and_keeps_the_store_usable(
         conn.execute("INSERT INTO quality_telemetry VALUES (?, 's', 'D2', 1, 1)", (project_id,))
         evidence_id = store_evidence(conn, project_id, "s", "transcript", b"fixture")
         execute_merge(conn, "s", [], evidence_id=evidence_id)
+        conn.execute(
+            "INSERT INTO claim_reports VALUES (?, 'run', 'origin', 'check', 'support', 1, ?, 'pytest')",
+            (live_id, evidence_id),
+        )
+        conn.execute(
+            "INSERT INTO swarm_observations VALUES ('scope', 'node', 'origin', ?, 1, 0, 'pytest')",
+            (evidence_id,),
+        )
         conn.execute("INSERT INTO session_decay_receipts VALUES (?, 's')", (project_id,))
         conn.commit()
 
@@ -58,7 +66,7 @@ def test_reset_clears_project_state_and_keeps_the_store_usable(
     with get_connection(db_path) as conn:
         tables = [
             "events", "render_ledger", "write_session_cache", "quality_telemetry",
-            "evidence_merge_receipts", "session_decay_receipts",
+            "evidence_merge_receipts", "session_decay_receipts", "claim_reports", "swarm_observations",
         ]
         if with_fts:
             tables.append("events_fts")

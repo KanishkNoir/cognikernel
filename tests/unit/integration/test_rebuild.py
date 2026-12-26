@@ -47,29 +47,16 @@ def seeded_project(project_path: Path, cfg: Config) -> tuple[Path, Config]:
 # ── dry-run ───────────────────────────────────────────────────────────────────
 
 class TestDryRun:
-    def test_dry_run_returns_evidence_count(
+    def test_dry_run_reports_evidence_and_path_without_creating_sidecar(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
         project_path, cfg = seeded_project
         result = rebuild_from_raw(project_path, dry_run=True, config=cfg)
         assert result["dry_run"] is True
-        assert result["evidence_count"] >= 1
-
-    def test_dry_run_does_not_create_sidecar(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, dry_run=True, config=cfg)
-        # sidecar_path is reported but the file must not exist
+        assert result["evidence_count"] == 2
         sidecar = Path(result["sidecar_path"])
+        assert sidecar.suffix == ".rebuild"
         assert not sidecar.exists()
-
-    def test_dry_run_reports_sidecar_path(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, dry_run=True, config=cfg)
-        assert result["sidecar_path"].endswith(".rebuild")
 
     def test_dry_run_empty_project_returns_zero(
         self, project_path: Path, cfg: Config
@@ -82,14 +69,7 @@ class TestDryRun:
 # ── sidecar creation ──────────────────────────────────────────────────────────
 
 class TestSidecarCreation:
-    def test_creates_sidecar_db_file(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, config=cfg)
-        assert Path(result["sidecar_path"]).exists()
-
-    def test_sidecar_path_format(
+    def test_creates_sidecar_at_expected_path(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
         project_path, cfg = seeded_project
@@ -97,6 +77,7 @@ class TestSidecarCreation:
         db_path = get_db_path(cfg, project_id)
         result = rebuild_from_raw(project_path, config=cfg)
         assert result["sidecar_path"] == str(db_path.parent / (db_path.name + ".rebuild"))
+        assert Path(result["sidecar_path"]).is_file()
 
     def test_source_db_is_untouched(
         self, seeded_project: tuple[Path, Config]
@@ -115,7 +96,7 @@ class TestSidecarCreation:
 
         assert before == after
 
-    def test_sidecar_has_valid_schema(
+    def test_sidecar_schema_and_source_metadata(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
         project_path, cfg = seeded_project
@@ -128,18 +109,10 @@ class TestSidecarCreation:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-        assert {"events", "raw_evidence", "event_provenance"} <= tables
-
-    def test_rebuild_records_source_in_meta(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, config=cfg)
-        sidecar_path = Path(result["sidecar_path"])
-        with get_connection(sidecar_path) as conn:
             src = conn.execute(
                 "SELECT value FROM meta WHERE key='rebuild_source'"
             ).fetchone()
+        assert {"events", "raw_evidence", "event_provenance"} <= tables
         assert src is not None
 
 
@@ -255,17 +228,6 @@ class TestContentIntegrity:
         assert result["total_inserted"] > 0
         assert (db_path.read_bytes(), db_path.stat().st_mtime_ns) == before
 
-    def test_sidecar_has_events(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, config=cfg)
-        sidecar_path = Path(result["sidecar_path"])
-        with get_connection(sidecar_path) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        assert count > 0
-        assert result["total_extracted"] >= 0
-
     def test_sidecar_evidence_rows_match_source(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
@@ -317,6 +279,7 @@ class TestContentIntegrity:
                 ).fetchall()
             }
 
+        assert src_keys
         assert src_keys == sidecar_keys
 
     def test_sidecar_provenance_links_valid(
@@ -337,42 +300,114 @@ class TestContentIntegrity:
             ).fetchone()[0]
         assert orphans == 0
 
-    def test_returns_stats_dict_with_expected_keys(
+    def test_rebuild_stats_for_two_sessions(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
         project_path, cfg = seeded_project
         result = rebuild_from_raw(project_path, config=cfg)
-        for key in (
-            "sidecar_path",
-            "evidence_count",
-            "sessions_processed",
-            "total_extracted",
-            "total_inserted",
-            "total_updated",
-            "errors",
-            "since_evidence_id",
-        ):
-            assert key in result
-
-    def test_stats_values_are_non_negative(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, config=cfg)
-        for key in ("evidence_count", "sessions_processed", "total_extracted",
-                    "total_inserted", "total_updated", "errors"):
-            assert result[key] >= 0
+        assert result["sidecar_path"]
+        assert result["since_evidence_id"] == 0
+        assert result["evidence_count"] == result["sessions_processed"] == 2
+        assert result["total_extracted"] >= result["total_inserted"] > 0
+        assert result["total_updated"] >= 0
+        assert result["errors"] == 0
 
 
 # ── since filter ──────────────────────────────────────────────────────────────
 
 class TestSinceFilter:
-    def test_since_zero_processes_all_evidence(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        result = rebuild_from_raw(project_path, since_evidence_id=0, config=cfg)
-        assert result["evidence_count"] >= 2
+    def test_partial_rebuild_keeps_report_on_claim_repeated_after_cutoff(self, project_path, cfg):
+        from cognikernel.storage.reports import record_report, verifications
+
+        text = "We decided to use SQLite for local storage because it requires no server."
+        first = session_end(project_path, "first", text, config=cfg)["evidence_id"]
+        second = session_end(project_path, "second", text, config=cfg)["evidence_id"]
+        pid = hash_project_path(project_path)
+        with get_connection(get_db_path(cfg, pid)) as conn:
+            event, = conn.execute("SELECT id, evidence_id FROM events").fetchall()
+            assert event["evidence_id"] == first
+            assert record_report(conn, pid, event["id"], report_id="independent-check",
+                                 kind="check", origin_id="run", method_id="query",
+                                 source_evidence_id=first)
+            expected = verifications(conn, pid)[event["id"]]
+
+        rebuilt = rebuild_from_raw(project_path, since_evidence_id=first, config=cfg)
+        assert rebuilt["errors"] == rebuilt["reports_unmatched"] == 0
+        assert rebuilt["reports_restored"] == 1
+        with get_connection(Path(rebuilt["sidecar_path"])) as conn:
+            event, = conn.execute("SELECT id, evidence_id FROM events").fetchall()
+            assert event["evidence_id"] == second
+            assert verifications(conn, pid)[event["id"]] == expected
+            assert conn.execute("SELECT source_evidence_id FROM claim_reports").fetchone()[0] == first
+
+    @pytest.mark.parametrize("after_reports", [False, True])
+    def test_partial_swarm_rebuild_keeps_prior_dissent_and_original_receipt(
+        self, project_path, cfg, monkeypatch, after_reports,
+    ):
+        from dataclasses import replace
+
+        from cognikernel.integration import swarm
+        from cognikernel.integration.session import process_jobs, session_capture
+        from cognikernel.integration.why import explain_claims
+        from cognikernel.storage import jobs
+
+        def item(kind, **fields):
+            return json.dumps({"type": "response_item", "payload": {"type": kind, **fields}}) + "\n"
+
+        node = "tests/test_cache.py::test_redis"
+        observer = item("function_call", call_id="run", name="exec_command",
+                        arguments=json.dumps({"cmd": "pytest -v"}))
+        observer += item("function_call_output", call_id="run",
+                         output=json.dumps({"exit_code": 1, "output": f"{node} FAILED [100%]"}))
+        cfg = replace(cfg, capture_subagents=True, codex_sync_enabled=True)
+        kwargs = dict(config=cfg, evidence_source_type="codex_rollout", swarm_parent="lead")
+        first = session_end(project_path, "observer", observer, **kwargs)
+        claim = item("message", role="assistant", content=f"{node} passes.")
+        second = session_capture(project_path, "claimant", claim, **kwargs)
+        pid = hash_project_path(project_path)
+        db = get_db_path(cfg, pid)
+
+        original_ack = jobs.ack_stage
+
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("interrupted worker")
+
+        def ack_until_merge(conn, job_id, stage, **kwargs):
+            if stage == "MERGED":
+                interrupt()
+            return original_ack(conn, job_id, stage, **kwargs)
+
+        with monkeypatch.context() as patch:
+            if after_reports:
+                patch.setattr(jobs, "ack_stage", ack_until_merge)
+            else:
+                patch.setattr(swarm, "capture_reports", interrupt)
+            assert process_jobs(project_path, config=cfg, max_jobs=1)["failed"] == 1
+        receipt = "SELECT policy FROM evidence_merge_receipts WHERE evidence_id=?"
+        with get_connection(db) as conn:
+            policy, = conn.execute(receipt, (second["evidence_id"],)).fetchone()
+            assert json.loads(policy)["input_format"] == "codex_rollout"
+            before = conn.execute("SELECT COUNT(*) FROM claim_reports").fetchone()[0]
+            assert bool(before) == after_reports
+        assert process_jobs(project_path, config=cfg)["processed"] == 1
+        with get_connection(db) as conn:
+            assert conn.execute(receipt, (second["evidence_id"],)).fetchone()[0] == policy
+            current, = explain_claims(conn, pid, "test_redis")
+            assert current["mention_count"] == 1
+            assert current["verification"]["status"] == "disputed"
+            if after_reports:
+                assert conn.execute("SELECT COUNT(*) FROM claim_reports").fetchone()[0] == before
+
+        partial = rebuild_from_raw(project_path, since_evidence_id=first["evidence_id"], config=cfg)
+        assert partial["errors"] == 0
+        assert partial["evidence_count"] == partial["dependency_count"] == 1
+        with get_connection(Path(partial["sidecar_path"])) as conn:
+            rebuilt, = explain_claims(conn, pid, "test_redis")
+            assert rebuilt["verification"] == current["verification"]
+            assert conn.execute(
+                "SELECT source_evidence_id, passed FROM swarm_observations"
+            ).fetchone()[:] == (first["evidence_id"], 0)
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
     def test_since_high_id_processes_nothing(
         self, seeded_project: tuple[Path, Config]
@@ -396,24 +431,14 @@ class TestSinceFilter:
 
         full = rebuild_from_raw(project_path, since_evidence_id=0, config=cfg)
         partial = rebuild_from_raw(project_path, since_evidence_id=first_id, config=cfg)
-        assert partial["evidence_count"] < full["evidence_count"]
+        assert full["evidence_count"] == 2
+        assert partial["evidence_count"] == 1
 
 
 # ── idempotency ───────────────────────────────────────────────────────────────
 
 class TestIdempotency:
-    def test_second_rebuild_overwrites_first(
-        self, seeded_project: tuple[Path, Config]
-    ) -> None:
-        project_path, cfg = seeded_project
-        r1 = rebuild_from_raw(project_path, config=cfg)
-        r2 = rebuild_from_raw(project_path, config=cfg)
-        # Both runs succeed and produce a valid sidecar at the same path.
-        assert r1["sidecar_path"] == r2["sidecar_path"]
-        sidecar_path = Path(r2["sidecar_path"])
-        assert sidecar_path.exists()
-
-    def test_repeated_rebuild_produces_same_key_set(
+    def test_repeated_rebuild_reuses_path_and_preserves_key_set(
         self, seeded_project: tuple[Path, Config]
     ) -> None:
         project_path, cfg = seeded_project
@@ -428,8 +453,13 @@ class TestIdempotency:
                 }
 
         r1 = rebuild_from_raw(project_path, config=cfg)
+        # Snapshot the first output before the second rebuild replaces it.
+        first_keys = _key_set(r1["sidecar_path"])
+        assert first_keys
         r2 = rebuild_from_raw(project_path, config=cfg)
-        assert _key_set(r1["sidecar_path"]) == _key_set(r2["sidecar_path"])
+        assert r1["sidecar_path"] == r2["sidecar_path"]
+        assert Path(r2["sidecar_path"]).is_file()
+        assert first_keys == _key_set(r2["sidecar_path"])
 
 
 # ── empty project ─────────────────────────────────────────────────────────────
@@ -441,14 +471,9 @@ class TestEmptyProject:
         result = rebuild_from_raw(project_path, config=cfg)
         assert result["evidence_count"] == 0
         assert result["errors"] == 0
-        assert Path(result["sidecar_path"]).exists()
         assert not (cfg.projects_dir / f"{hash_project_path(project_path)}.db").exists()
-
-    def test_rebuild_empty_project_zero_events(
-        self, project_path: Path, cfg: Config
-    ) -> None:
-        result = rebuild_from_raw(project_path, config=cfg)
         sidecar_path = Path(result["sidecar_path"])
+        assert sidecar_path.is_file()
         with get_connection(sidecar_path) as conn:
             count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         assert count == 0

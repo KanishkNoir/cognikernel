@@ -104,50 +104,6 @@ def _build_env(cognikernel_dir: Path) -> dict:
 
 
 class TestPreToolStrictMode:
-    def test_skeleton_fresh_first_read_is_denied(self, tmp_path: Path) -> None:
-        cognikernel_dir, project_path = _make_project(tmp_path)
-        _seed_symbol_files(cognikernel_dir, project_path, "app/main.py")
-        env = _build_env(cognikernel_dir)
-
-        result = _run_pretool({
-            "tool_name": "Read",
-            "session_id": "sess-1",
-            "cwd": str(project_path),
-            "tool_input": {"file_path": str(project_path / "app/main.py")},
-        }, env)
-
-        assert result.returncode == 0
-        out = json.loads(result.stdout)
-        hook = out["hookSpecificOutput"]
-        assert hook["permissionDecision"] == "deny"
-        assert "Codebase skeleton" in hook["permissionDecisionReason"]
-
-    def test_retry_within_window_is_allowed_with_body_needed_context(
-        self, tmp_path: Path,
-    ) -> None:
-        cognikernel_dir, project_path = _make_project(tmp_path)
-        _seed_symbol_files(cognikernel_dir, project_path, "app/main.py")
-        env = _build_env(cognikernel_dir)
-        payload = {
-            "tool_name": "Read",
-            "session_id": "sess-1",
-            "cwd": str(project_path),
-            "tool_input": {"file_path": str(project_path / "app/main.py")},
-        }
-
-        # First attempt — denied.
-        r1 = _run_pretool(payload, env)
-        out1 = json.loads(r1.stdout)
-        assert out1["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-        # Immediate retry — allowed (still well within 60s).
-        r2 = _run_pretool(payload, env)
-        out2 = json.loads(r2.stdout)
-        assert out2["hookSpecificOutput"]["permissionDecision"] == "allow"
-        # The "body-needed retry" hint flows as additionalContext.
-        ctx = out2["hookSpecificOutput"].get("additionalContext", "")
-        assert "body-needed retry" in ctx
-
     def test_full_lifecycle_blocks_3x_reread(self, tmp_path: Path) -> None:
         """The Arm C regression case: same file Read 3 times in one session.
 
@@ -171,6 +127,7 @@ class TestPreToolStrictMode:
 
         # 1. First denial — skeleton-fresh.
         r1 = _run_pretool(payload, env)
+        assert r1.returncode == 0, r1.stderr
         d1 = json.loads(r1.stdout)["hookSpecificOutput"]
         assert d1["permissionDecision"] == "deny"
         assert "Codebase skeleton" in d1["permissionDecisionReason"]
@@ -179,6 +136,7 @@ class TestPreToolStrictMode:
         r2 = _run_pretool(payload, env)
         d2 = json.loads(r2.stdout)["hookSpecificOutput"]
         assert d2["permissionDecision"] == "allow"
+        assert "body-needed retry" in d2.get("additionalContext", "")
 
         # 3. PostToolUse:Read records the successful read in the cache.
         # In production Claude Code fires this automatically. We invoke it
