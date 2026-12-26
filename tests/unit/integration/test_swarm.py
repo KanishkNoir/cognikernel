@@ -343,6 +343,39 @@ def test_codex_desktop_literal_command_and_dispute(host):
     assert claim["importance"]["factors"]["repetition"] == 1
 
 
+def test_mixed_pytest_failure_reports_each_node_independently(host):
+    sibling = "tests/test_cache.py::test_other"
+    answer = item("message", role="assistant", content=f"{NODE} passes.\n{sibling} passes.")
+    mixed = item("function_call_output", call_id="mixed", output=json.dumps({
+        "exit_code": 1, "output": f"{NODE} PASSED [ 50%]\n{sibling} FAILED [100%]",
+    }))
+    rollout(host, "mixed", call("mixed"), mixed, answer)
+    passing, = drain(host, "test_redis")
+    failing, = drain(host, "test_other")
+    assert passing["verification"]["status"] == "checked"
+    assert failing["verification"]["status"] == "disputed"
+
+
+def test_successful_pytest_exit_does_not_substantiate_failed_node(host):
+    output = item("function_call_output", call_id="inconsistent", output=json.dumps({
+        "exit_code": 0, "output": f"{NODE} FAILED [100%]",
+    }))
+    rollout(host, "inconsistent", call("inconsistent"), output,
+            item("message", role="assistant", content=CLAIM))
+    claim, = drain(host)
+    assert claim["verification"]["status"] == "unknown"
+
+
+def test_failing_quiet_single_node_does_not_substantiate_passing_summary(host):
+    output = item("function_call_output", call_id="inconsistent", output=json.dumps({
+        "exit_code": 1, "output": "1 passed in 0.7s",
+    }))
+    rollout(host, "inconsistent", call("inconsistent", f"pytest -q {NODE}"), output,
+            item("message", role="assistant", content=CLAIM))
+    claim, = drain(host)
+    assert claim["verification"]["status"] == "unknown"
+
+
 @pytest.mark.parametrize("records", [
     [result("missing")],
     [call("a"), result("b")],

@@ -97,6 +97,28 @@ def test_old_workers_cannot_hide_new_dissent_or_retain_credit_on_dirty_checkout(
     assert "worktree changed" in dirty and "checked:" not in dirty and "disputed" in dirty
 
 
+def test_withheld_dense_hit_does_not_disable_lexical_fallback(project, monkeypatch):
+    path, pid, cfg, conn = project
+    worker = _worker(conn, pid, "stale", "Redis cache policy from an old checkout", revision="deadbeef")
+    decision = insert_event(conn, Event(pid, "user", "DECISION", {
+        "description": "Redis cache policy uses shared invalidation", "authority": "user_stated",
+    }, "user-policy"))
+    monkeypatch.setattr("cognikernel.embedding.model.warm", lambda: None)
+    monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: True)
+    monkeypatch.setattr("cognikernel.embedding.retrieval.recall", lambda *a, **k: [
+        {"id": worker, "event_type": "DECISION", "description": "Redis cache policy from an old checkout", "score": 0.9},
+    ])
+    monkeypatch.setattr("cognikernel.storage.fts.fts_enabled", lambda _: False)
+
+    result = recall_memory(path, "Redis cache policy", limit=1, config=cfg)
+    assert "Redis cache policy uses shared invalidation" in result
+    assert "old checkout" not in result and "another revision or checkout" in result
+    explanation = explain_recall(conn, pid, "Redis cache policy", cfg, limit=1, project_path=path)
+    assert explanation["fallback"] == "legacy lexical scan"
+    assert [hit["id"] for hit in explanation["candidates"]] == [decision]
+    assert "another revision or checkout" in render_explain(explanation)
+
+
 def test_pretool_cannot_restate_worker_policy_as_user_authority(project):
     path, pid, cfg, conn = project
     rule = "Never persist customer payment credentials in application log files"

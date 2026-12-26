@@ -160,11 +160,13 @@ def _observations(command: str, output: str, success: bool, call_id: str):
             r"(?:(?:python3? -m )?pytest) (?:-q )?" + re.escape(selected[0]) + r"(?: -q)?", command
         ):
             summary = re.search(r"(?m)^=*\s*1 (passed|failed) in [\d.]+s[ =]*\r?$", output)
-            if summary:
+            if summary and (summary[1] == "passed") == success:
                 results = [(selected[0], summary[1].upper())]
         for node, status in results:
             passed = status == "PASSED"
-            if passed == success:
+            # A failing suite can include passing nodes; a successful suite
+            # cannot substantiate a FAILED result.
+            if passed or not success:
                 node = _pytest_node(node)
                 yield Observation("check", "pytest/" + _digest(call_id, node), node, passed,
                                   command.startswith(("$env:PYTHONPATH=", "PYTHONPATH=")),

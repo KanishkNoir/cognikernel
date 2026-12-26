@@ -220,7 +220,7 @@ class DeliveryFilter:
         result = hybrid_candidates(conn, project_id, query, n_per_axis=per_axis, excluded_ids=excluded)
         self.withheld.update(result["withheld"])
         result["fallback"] = None
-        if not result["fused"] and not result["withheld"] and fallback_limit is not None:
+        if not result["fused"] and fallback_limit is not None:
             rows = _lexical_recall(conn, project_id, query, fallback_limit + len(excluded))
             result["fused"] = self.visible(rows, fallback_limit)
             result["fallback"] = "legacy lexical scan"

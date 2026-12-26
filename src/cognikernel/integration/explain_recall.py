@@ -115,7 +115,7 @@ def _claim_verdict(conn: sqlite3.Connection, project_id: str, claim_id: int, exp
     bm25_rank = next((i for i, h in enumerate(candidates["lexical_hits"], 1) if h["id"] == claim_id), None)
 
     if position is None and explanation["fallback"]:
-        verdict = (f"not in the legacy lexical scan's top {limit} (neither axis returned any "
+        verdict = (f"not in the legacy lexical scan's top {limit} (neither axis returned an eligible "
                    "candidate for this query, so recall used that scan)")
     elif position is None:
         verdict = (f"neither axis surfaced it within its top {per_axis} for this query; "
@@ -253,7 +253,7 @@ def render_explain(data: dict[str, Any]) -> str:
         f"  dense           {dense['status']} ({dense['model']}) · {dense['matches']} match(es)",
     ]
     if data["fallback"]:
-        lines.append("  fallback        neither axis returned anything, so recall used the legacy lexical scan")
+        lines.append("  fallback        neither axis returned an eligible candidate, so recall used the legacy lexical scan")
         lines.append(f"  recall          legacy lexical scan (score = Jaccard overlap), top {fusion['limit']} returned")
     else:
         if dense["status"] != "available" and lexical["status"] == "available":

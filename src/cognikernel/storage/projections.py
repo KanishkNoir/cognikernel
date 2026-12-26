@@ -17,7 +17,7 @@ from cognikernel.storage.sections import (
 )
 from cognikernel.utils.paths import canonicalize_path, is_bare_basename
 
-_PROJECTION_FORMAT = "2"
+_PROJECTION_FORMAT = "3"
 
 
 @dataclass
@@ -170,6 +170,7 @@ def build_projection(
             (project_id,),
         )
     }
+    parent_events = []
 
     for event in events:
         rec: dict[str, Any] = {
@@ -186,11 +187,15 @@ def build_projection(
         if is_worker_proposal(event.payload) or event.evidence_id in worker_evidence:
             rec["worker_proposal"] = True
             rec["captured_at_sha"] = event.captured_at_sha
+        else:
+            parent_events.append(event)
         if event.event_type in _HARD_TYPES:
             hard_constraints.append(rec)
         elif event.event_type in _GRAVEYARD_TYPES:
             graveyard.append(rec)
         elif event.event_type in _COMPONENT_TYPES:
+            if rec.get("worker_proposal"):
+                continue  # Delegated workers cannot replace the established component map.
             # C2: canonicalize and drop bare-basename noise. Two events with
             # different separator styles or trailing slashes now collapse to
             # one key; an event whose path is just `env.py` (no directory)
@@ -245,7 +250,7 @@ def build_projection(
     _apply_composite_weights(
         conn,
         project_id,
-        events,
+        parent_events,
         [hard_constraints, ranked_decisions, graveyard,
          active_threads, list(component_map.values())],
         explain=explain_weights,
@@ -348,11 +353,9 @@ def _apply_composite_weights(
     from cognikernel.storage.events import Event
 
     # Session ordinals — 1..N by first appearance (events are id-ascending).
+    # Caller excludes workers so they cannot advance the parent session clock.
     session_ord: dict[str, int] = {}
-    worker_ids = {rec["id"] for bucket in bucket_lists for rec in bucket if rec.get("worker_proposal")}
     for e in events:
-        if e.id in worker_ids:
-            continue  # Different workers do not advance the parent session clock.
         if e.session_id not in session_ord:
             session_ord[e.session_id] = len(session_ord) + 1
     current_session = len(session_ord)

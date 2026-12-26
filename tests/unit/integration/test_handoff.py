@@ -113,3 +113,22 @@ def test_empty_merge_receipt_requires_final_ack_in_same_read_snapshot(tmp_path):
         reader.commit()
         assert read_handoff(reader, pid, cfg).status == "ready"
         assert writer.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+
+
+def test_dead_lettered_capture_remains_failed_even_with_merge_receipt(conn):
+    cfg = Config()
+    for actor in ("failed", "awaiting-ack"):
+        eid = store_evidence(conn, "p", actor, "transcript", "synthetic text")
+        job = enqueue_extraction(conn, "p", actor, eid, "extract.transcript")
+        conn.execute("INSERT INTO evidence_merge_receipts(evidence_id) VALUES (?)", (eid,))
+        conn.commit()
+        ack_stage(conn, job, "MERGED")
+        if actor == "failed":
+            conn.execute("UPDATE extraction_jobs SET state='dead_lettered' WHERE id=?", (job,))
+            conn.commit()
+
+    status = read_handoff(conn, "p", cfg, check_projection=False)
+    assert status.status == "failed"
+    assert status.counts == {"failed": 1, "committed_unacknowledged": 1}
+    assert "1 capture(s) failed" in status.notice()
+    assert "1 capture(s) merged and await final acknowledgement" in status.notice()

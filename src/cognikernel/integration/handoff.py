@@ -68,9 +68,9 @@ def read_handoff(
             SELECT CASE
                        WHEN r.evidence_id IS NOT NULL AND j.state = 'completed'
                             AND a.job_id IS NOT NULL THEN 'ready'
+                       WHEN j.state = 'dead_lettered' THEN 'failed'
                        WHEN r.evidence_id IS NOT NULL THEN 'committed_unacknowledged'
                        WHEN j.state IN ('queued','claimed','running','partial','retryable_failure') THEN 'pending'
-                       WHEN j.state = 'dead_lettered' THEN 'failed'
                        WHEN j.state = 'skipped_policy' THEN 'excluded'
                        ELSE 'missing_coverage'
                    END AS status
