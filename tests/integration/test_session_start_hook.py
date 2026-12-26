@@ -57,6 +57,7 @@ class TestSessionStartHookSubprocess:
         assert hook_out.get("hookEventName") == "SessionStart"
         assert "additionalContext" in hook_out
         assert "auto-generated" in hook_out["additionalContext"]
+        assert project_path.name in hook_out["additionalContext"]
 
     def test_clear_event_also_triggers_reinject(self, tmp_path: Path) -> None:
         cognikernel_dir = tmp_path / "cognikernel"
@@ -89,10 +90,9 @@ class TestSessionStartHookSubprocess:
         data = json.loads(result.stdout)
         assert data["hookSpecificOutput"]["hookEventName"] == "SessionStart"
         ctx = data["hookSpecificOutput"]["additionalContext"]
-        # Trust header present (canonical-source contract) ...
-        assert "canonical source of truth" in ctx
-        # ... and the anti-narration rule that fixes the "lock this in?" behavior.
-        assert "never ask to save" in ctx
+        # Initialising an empty store provides no prior capture coverage.
+        assert ctx.startswith("[CogniKernel handoff incomplete]")
+        assert "canonical source of truth" not in ctx
 
     def test_missing_cwd_produces_no_output(self, tmp_path: Path) -> None:
         payload = {"source": "compact"}
@@ -131,19 +131,3 @@ class TestSessionStartHookSubprocess:
             timeout=10,
         )
         assert result.returncode == 0
-
-    def test_additional_context_contains_project_name(self, tmp_path: Path) -> None:
-        cognikernel_dir = tmp_path / "cognikernel"
-        project_path = tmp_path / "wonderproject"
-        project_path.mkdir()
-
-        cfg = Config(cognikernel_dir=cognikernel_dir)
-        init_project(project_path, config=cfg)
-
-        payload = {"source": "compact", "cwd": str(project_path)}
-        result = _run_hook(payload, env_overrides={"COGNIKERNEL_DIR": str(cognikernel_dir)})
-
-        assert result.returncode == 0
-        data = json.loads(result.stdout)
-        context = data["hookSpecificOutput"]["additionalContext"]
-        assert "wonderproject" in context

@@ -25,6 +25,63 @@ VALID_EVENT_TYPES: frozenset[str] = frozenset({
     "THREAD_CLOSE",
 })
 
+CLAIM_TYPES = VALID_EVENT_TYPES - {"COMPONENT_STATUS", "THREAD_OPEN", "THREAD_CLOSE"}
+
+
+def is_worker_proposal(payload: dict[str, Any]) -> bool:
+    """Identify claims from delegated workers, including older test reports."""
+    return bool(payload.get("swarm_scope")) or payload.get("provenance") == "worker_test"
+
+
+@dataclass(frozen=True)
+class Verification:
+    """Host-reported evidence for one claim, separate from transcript mentions."""
+
+    checks: int = 0  # distinct supporting observation origins
+    repeats: int = 0
+    unknown: int = 0
+    disputes: int = 0
+    methods: int = 0  # connected groups of known methods and their origins
+    reproductions: int = 0  # additional distinct observations within those groups
+
+    @property
+    def unknown_methods(self) -> int:
+        return self.checks - self.methods - self.reproductions
+
+    @property
+    def status(self) -> str:
+        if self.disputes:
+            return "disputed"
+        if self.methods >= 2:
+            return "verified"
+        if self.reproductions:
+            return "reproduced"
+        if self.methods:
+            return "checked"
+        if self.checks or self.unknown:
+            return "unknown"
+        return "repeated" if self.repeats else "unknown"
+
+    @property
+    def credit(self) -> int:
+        # Dissent is a review signal. A majority cannot resolve it.
+        return 0 if self.disputes else self.methods
+
+    def label(self) -> str:
+        if self.disputes:
+            return " [disputed]"
+        if self.methods >= 2:
+            return f" [verified by {self.methods} independent methods]"
+        if self.reproductions:
+            return f" [reproduced: {1 + self.reproductions} checks, 1 method]"
+        if self.methods:
+            return " [checked: 1 method]"
+        if self.checks or self.unknown:
+            return " [independence unknown]"
+        if self.repeats:
+            return " [repeated, no independent checks]"
+        return ""
+
 
 @dataclass
 class Event:
@@ -53,6 +110,8 @@ class Event:
     # note: a guessed sha would make future replay confidently wrong rather
     # than honestly bounded).
     captured_at_sha: str | None = None
+    # Derived at read time, never accepted from extracted transcript text.
+    verification: Verification = field(default_factory=Verification)
 
     def __post_init__(self) -> None:
         if self.event_type not in VALID_EVENT_TYPES:

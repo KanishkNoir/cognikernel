@@ -15,9 +15,8 @@ repo: Go with grouped type declarations and pointer/value receivers, Python with
 classes and methods, Java with annotations and a nested class, and TypeScript
 with an import edge between two files.
 """
-import os
+import shutil
 import sqlite3
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -35,27 +34,32 @@ Assistant: Pick up the last task as if the break never happened.
 """
 
 
-@pytest.fixture()
-def captured(tmp_path, monkeypatch):
-    """Run the real capture path over a copy of the sandbox; yield (conn, pid)."""
-    import shutil
-
-    proj = tmp_path / "demo"
-    shutil.copytree(FIXTURE, proj)
-    monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "home"))
-
+@pytest.fixture(scope="module")
+def sandbox_capture(tmp_path_factory):
+    """Capture once. All assertions inspect the same project and rendered block."""
     from cognikernel.config import Config
-    from cognikernel.integration.session import init_project, session_end
-    from cognikernel.storage.connection import get_db_path, resolve_project_id
+    from cognikernel.integration.session import init_project, render_state, session_end
+    from cognikernel.storage.connection import get_db_path
 
-    init_project(proj)
-    session_end(proj, "sess-1", TRANSCRIPT)
+    root = tmp_path_factory.mktemp("multilang")
+    proj = root / "demo"
+    shutil.copytree(FIXTURE, proj)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("COGNIKERNEL_DIR", str(root / "home"))
+        cfg = Config.load(project_path=proj)
+        pid = init_project(proj, config=cfg)
+        session_end(proj, "sess-1", TRANSCRIPT, config=cfg)
+        return get_db_path(cfg, pid), pid, render_state(proj, config=cfg)
 
-    cfg = Config.load(project_path=proj)
-    pid = resolve_project_id(proj, cfg)
-    conn = sqlite3.connect(get_db_path(cfg, pid))
-    yield conn, pid, proj
-    conn.close()
+
+@pytest.fixture
+def captured(sandbox_capture):
+    db, pid, block = sandbox_capture
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        yield conn, pid, block
+    finally:
+        conn.close()
 
 
 class TestSymbolExtractionByLanguage:
@@ -126,10 +130,7 @@ class TestQualityGateOnRealCapture:
 
 class TestRenderedBlock:
     def test_block_lists_first_party_files_and_no_boilerplate(self, captured) -> None:
-        from cognikernel.integration.session import render_state
-
-        _conn, _pid, proj = captured
-        block = render_state(str(proj))
+        _, _, block = captured
         assert "src/payments/charge.py" in block
         assert "web/src/checkout.ts" in block
         assert "as if the break never happened" not in block
@@ -137,8 +138,5 @@ class TestRenderedBlock:
     def test_cross_type_duplicate_renders_once(self, captured) -> None:
         """The Redis abandonment is stored under several types; the render-time
         structural filter must collapse it to a single line."""
-        from cognikernel.integration.session import render_state
-
-        _conn, _pid, proj = captured
-        block = render_state(str(proj))
+        _, _, block = captured
         assert block.lower().count("explicitly abandoned approach") <= 1

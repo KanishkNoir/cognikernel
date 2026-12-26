@@ -21,6 +21,8 @@ import sqlite3
 from typing import Any
 
 from cognikernel.config import Config
+from cognikernel.integration.claim_delivery import ClaimDelivery, read_claim_delivery
+from cognikernel.integration.handoff import HandoffStatus, read_handoff
 
 _MAX_DESCRIPTION = 70
 _NEAR_MISSES = 4
@@ -41,12 +43,12 @@ def _dense_status(available: bool) -> dict[str, Any]:
 
 
 def _ck1(conn: sqlite3.Connection, project_id: str, query: str, config: Config,
-         session_id: str | None) -> dict[str, Any]:
+         session_id: str | None, handoff: HandoffStatus, deliveries: dict[int, ClaimDelivery]) -> dict[str, Any]:
     from cognikernel.delta.supersede import normalize_for_overlap
     from cognikernel.integration import query as live
-    from cognikernel.retrieval.hybrid import hybrid_candidates
-
-    hits = hybrid_candidates(conn, project_id, query, n_per_axis=live.CK1_PER_AXIS)["fused"][:live.CK1_CANDIDATES]
+    scope = live.DeliveryFilter(deliveries)
+    hits = scope.candidates(conn, project_id, query, live.CK1_PER_AXIS)["fused"][:live.CK1_CANDIDATES]
+    live.annotate_reports(conn, project_id, hits, scope)
     q_toks = normalize_for_overlap(query)
     echoes = [h["id"] for h in hits if q_toks and live.is_ck1_echo(q_toks, h)]
     remaining = [h for h in hits if h["id"] not in echoes]
@@ -56,17 +58,19 @@ def _ck1(conn: sqlite3.Connection, project_id: str, query: str, config: Config,
         from cognikernel.storage.render_ledger import rendered_event_ids
 
         seen = rendered_event_ids(conn, project_id, session_id)
-    already_seen = [h["id"] for h in remaining if h["id"] in seen]
-    remaining = [h for h in remaining if h["id"] not in seen]
+    already_seen = [h["id"] for h in remaining if h["id"] in seen and not h.get("disputed")]
+    remaining = [h for h in remaining if h["id"] not in already_seen]
 
     decisions = live.ck1_gate_decisions(remaining, query, config)
     passed = [h for h, ok, _ in decisions if ok]
     capped = passed[: config.ck1_max_events]
     # The same size-limit loop recall_for_prompt runs before it pushes anything.
-    _, injected = live.fit_ck1_budget(capped, config)
+    scope_notice = scope.notice()
+    lines, injected = live.fit_ck1_budget(capped, config, handoff, scope_notice)
     return {
         "limit": live.CK1_CANDIDATES,
         "per_axis": live.CK1_PER_AXIS,
+        "scope_notice": scope_notice if scope_notice in lines else "",
         "candidates": [h["id"] for h in hits],
         "echo_filtered": echoes,
         "session": session_id,
@@ -81,11 +85,12 @@ def _ck1(conn: sqlite3.Connection, project_id: str, query: str, config: Config,
         "budget_tokens": config.query_injection_max_tokens,
         "over_budget": [h["id"] for h in capped if h["id"] not in injected],
         "injected": injected,
+        "notice_only": bool(lines and not injected),
     }
 
 
 def _claim_verdict(conn: sqlite3.Connection, project_id: str, claim_id: int, explanation: dict[str, Any],
-                   candidates: dict[str, Any]) -> dict[str, Any]:
+                   candidates: dict[str, Any], deliveries: dict[int, ClaimDelivery]) -> dict[str, Any]:
     row = conn.execute(
         "SELECT id, event_type, payload, superseded_by, archived FROM events WHERE id = ? AND project_id = ?",
         (claim_id, project_id),
@@ -99,6 +104,10 @@ def _claim_verdict(conn: sqlite3.Connection, project_id: str, claim_id: int, exp
                                    "so it is never a candidate (see `cognikernel why`)"}
     if row["archived"]:
         return {**base, "verdict": "archived: recall searches only live claims, so it is never a candidate"}
+    worker = deliveries.get(claim_id)
+    if worker and not worker.eligible:
+        return {**base, "verdict": f"withheld before recall and CK-1 ranking ({worker.reason})",
+                "reason": worker.reason}
 
     limit, per_axis = explanation["fusion"]["limit"], explanation["fusion"]["per_axis"]
     position = next((c["rank"] for c in explanation["candidates"] if c["id"] == claim_id), None)
@@ -150,25 +159,46 @@ def explain_recall(
     per_axis: int | None = None,
     claim_id: int | None = None,
     session_id: str | None = None,
+    project_path: str | None = None,
 ) -> dict[str, Any]:
     """`limit` and `per_axis` default to the live recall sizes in query.py."""
+    # The CLI supplies a read-only connection. Respect any caller-owned
+    # transaction while pinning both retrieval passes to the status snapshot.
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        handoff = read_handoff(conn, project_id, config, check_projection=False)
+        deliveries = read_claim_delivery(conn, project_id, project_path)
+        return _explain_snapshot(conn, project_id, query, config, handoff, limit, per_axis, claim_id,
+                                 session_id, deliveries)
+    finally:
+        if own_snapshot:
+            conn.rollback()
+
+
+def _explain_snapshot(
+    conn: sqlite3.Connection, project_id: str, query: str, config: Config, handoff: HandoffStatus,
+    limit: int | None, per_axis: int | None, claim_id: int | None, session_id: str | None,
+    deliveries: dict[int, ClaimDelivery],
+) -> dict[str, Any]:
     from cognikernel.integration import query as live
-    from cognikernel.retrieval.hybrid import _RRF_K, hybrid_candidates
+    from cognikernel.retrieval.hybrid import _RRF_K
     from cognikernel.storage.fts import build_match_query
 
     limit = live.RECALL_LIMIT if limit is None else limit
     per_axis = live.RECALL_PER_AXIS if per_axis is None else per_axis
-    candidates = hybrid_candidates(conn, project_id, query, n_per_axis=per_axis)
+    scope = live.DeliveryFilter(deliveries)
+    candidates = scope.candidates(conn, project_id, query, per_axis, fallback_limit=limit)
     fused = candidates["fused"]
-    fallback = None
-    if not fused:
-        # _recall_hits: hybrid returned nothing, so recall uses the Jaccard scan.
-        fused = [{**h, "dense_rank": None, "bm25_rank": None, "cosine": None}
-                 for h in live._lexical_recall(conn, project_id, query, limit)]
-        fallback = "legacy lexical scan"
+    live.annotate_reports(conn, project_id, fused, scope)
+    fallback = candidates["fallback"]
 
     explanation: dict[str, Any] = {
         "query": query,
+        "handoff": {**handoff.as_dict(), "notice": handoff.notice()},
+        "scope_notice": scope.notice(),
+        "withheld": [{"id": eid, "reason": deliveries[eid].reason} for eid in sorted(scope.withheld)],
         "terms": build_match_query(query),
         "axes": {
             "lexical": {
@@ -188,6 +218,7 @@ def explain_recall(
                 "id": h["id"],
                 "event_type": h["event_type"],
                 "description": h.get("description", ""),
+                "verification_label": h.get("verification_label", ""),
                 "score": h["score"],
                 "dense_rank": h.get("dense_rank"),
                 "bm25_rank": h.get("bm25_rank"),
@@ -196,11 +227,11 @@ def explain_recall(
             }
             for rank, h in enumerate(fused, 1)
         ],
-        "ck1": _ck1(conn, project_id, query, config, session_id),
+        "ck1": _ck1(conn, project_id, query, config, session_id, handoff, deliveries),
         "claim": None,
     }
     if claim_id is not None:
-        explanation["claim"] = _claim_verdict(conn, project_id, claim_id, explanation, candidates)
+        explanation["claim"] = _claim_verdict(conn, project_id, claim_id, explanation, candidates, deliveries)
     return explanation
 
 
@@ -216,6 +247,7 @@ def render_explain(data: dict[str, Any]) -> str:
     lexical, dense, fusion = data["axes"]["lexical"], data["axes"]["dense"], data["fusion"]
     lines = [
         f'explain-recall "{data["query"]}"',
+        f"  handoff         {data['handoff']['notice'] or 'ready'}",
         f"  terms           {data['terms'] or '(none: every word was too short or a stopword)'}",
         f"  lexical (BM25)  {lexical['status']} · {lexical['matches']} match(es) in its top {fusion['per_axis']}",
         f"  dense           {dense['status']} ({dense['model']}) · {dense['matches']} match(es)",
@@ -229,6 +261,8 @@ def render_explain(data: dict[str, Any]) -> str:
         lines.append(f"  recall          {fusion['method']} (K={fusion['k']}, score = normalized fusion), "
                      f"top {fusion['limit']} returned")
 
+    if data["scope_notice"]:
+        lines.append("  " + data["scope_notice"])
     lines += ["", "  rank  claim     recall  score  dense  bm25  cosine  claim text"]
     if not data["candidates"]:
         lines.append("  (no candidates)")
@@ -241,14 +275,20 @@ def render_explain(data: dict[str, Any]) -> str:
         cosine = f"{c['cosine']:.2f}" if isinstance(c["cosine"], (int, float)) else "-"
         lines.append(f"  {c['rank']:>4}  #{c['id']:<7} {'yes' if c['in_recall'] else 'cut':>6}  "
                      f"{c['score']:>5.2f}  {_cell(c['dense_rank'], 5)}  {_cell(c['bm25_rank'], 4)}  "
-                     f"{cosine:>6}  {_short(c['description'])}")
+                     f"{cosine:>6}  {_short(c['description'])}{c['verification_label']}")
     hidden = len(data["candidates"]) - len(shown)
     if hidden:
         lines.append(f"  ... {hidden} more candidate(s) below the cut (see --json)")
 
     ck1 = data["ck1"]
     lines += ["", f"CK-1 per-prompt push (top {ck1['limit']} candidates, {ck1['per_axis']} per axis)"]
-    if not ck1["candidates"]:
+    warning = "the handoff warning"
+    if ck1["scope_notice"]:
+        warning = "the handoff and scope warnings" if data["handoff"]["notice"] else "the scope warning"
+        lines.append("  " + ck1["scope_notice"])
+    if not ck1["candidates"] and ck1["notice_only"]:
+        lines.append(f"  no candidates: only {warning} would be pushed")
+    elif not ck1["candidates"]:
         lines.append("  no candidates: nothing would be pushed")
     else:
         if ck1["echo_filtered"]:
@@ -267,6 +307,8 @@ def render_explain(data: dict[str, Any]) -> str:
                          + f" (injection limit {ck1['budget_tokens']} tokens)")
         if ck1["injected"]:
             lines.append("  would push      " + ", ".join(f"#{i}" for i in ck1["injected"]))
+        elif ck1["notice_only"]:
+            lines.append(f"  would push      only {warning}")
         else:
             lines.append("  would push      nothing (silence is the default)")
 

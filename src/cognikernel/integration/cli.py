@@ -56,6 +56,14 @@ def main() -> None:
     argv = sys.argv[1:]
     if argv and argv[0] in _HOOK_ENTRYPOINTS:
         from cognikernel.integration import hooks
+        if argv[1:]:
+            if len(argv) != 3 or argv[1] != "--project-root" or not Path(argv[2]).is_absolute():
+                return
+            from cognikernel.integration.capture_scope import project_allowed, reject_capture
+            if not project_allowed(argv[2]):
+                reject_capture("claude", "binding_mismatch")
+                return
+            os.environ["COGNIKERNEL_PROJECT_PATH"] = argv[2]
         getattr(hooks, _HOOK_ENTRYPOINTS[argv[0]])()
         return
     parser = argparse.ArgumentParser(
@@ -127,6 +135,8 @@ def main() -> None:
     )
     p_capture.add_argument("project_path", help="Path to the project root")
     p_capture.add_argument("transcript_file", help="Path to the JSONL session file")
+    p_capture.add_argument("--stdin", action="store_true",
+                           help="Read the JSONL snapshot from stdin and retain the path for attribution")
     p_capture.add_argument("--auto-session-id", action="store_true",
                            help="Derive session ID from the JSONL filename stem")
     p_capture.add_argument("--session-id", default=None, metavar="ID")
@@ -312,6 +322,15 @@ def main() -> None:
             raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
         return number
 
+    report = sub.add_parser("report", help="Record a host's evidence about an existing claim")
+    report.add_argument("project_path")
+    report.add_argument("claim_id", type=_positive_int, help="Numeric claim ID from why")
+    report.add_argument("--report-id", required=True, help="Stable delivery ID, e.g. run/worker/item")
+    report.add_argument("--kind", required=True, choices=("repeat", "check", "unknown"))
+    report.add_argument("--origin", help="Original observation ID, shared across forwarded copies")
+    report.add_argument("--method", help="Stable check method ID, shared across runs of the same procedure")
+    report.add_argument("--outcome", choices=("support", "dispute"), default="support")
+
     p_why = sub.add_parser(
         "why",
         help="Explain a claim: its source, session, admission and what it replaced",
@@ -391,6 +410,8 @@ def _dispatch(args: argparse.Namespace) -> None:
         _cmd_failures(args)
     elif args.command == "why":
         _cmd_why(args)
+    elif args.command == "report":
+        _cmd_report(args)
     elif args.command == "explain-recall":
         _cmd_explain_recall(args)
     elif args.command == "rebuild":
@@ -811,13 +832,16 @@ def _prepare_claude_mcp(
         server = servers["cognikernel"]
         if not isinstance(server, dict):
             raise ValueError(f"{mcp_path}: the cognikernel entry must be an object")
-        if not _managed_mcp_server(server) or server.keys() - {"type", "command", "args"}:
+        env = server.get("env", {})
+        if (not _managed_mcp_server(server) or server.keys() - {"type", "command", "args", "env"}
+                or not isinstance(env, dict) or env.keys() - {"COGNIKERNEL_PROJECT_PATH"}):
             print(f"Kept the custom cognikernel registration in {mcp_path}.", file=sys.stderr)
             return False
     else:
         server = {}
 
-    updated = {**server, "type": "stdio", "command": python_exe, "args": _MCP_ARGS}
+    updated = {**server, "type": "stdio", "command": python_exe, "args": _MCP_ARGS,
+               "env": {"COGNIKERNEL_PROJECT_PATH": str(mcp_path.parent)}}
     servers["cognikernel"] = updated
     if "cognikernel" in disabled:
         print(f"Claude's cognikernel server is disabled in {settings_path}.", file=sys.stderr)
@@ -883,7 +907,10 @@ def _cmd_init(args: argparse.Namespace) -> None:
     python_exe = Path(sys.executable).as_posix()
 
     def _hook_cmd(subcommand: str) -> str:
-        return f"{shlex.quote(python_exe)} -m cognikernel {subcommand}"
+        command = f"{shlex.quote(python_exe)} -m cognikernel {subcommand}"
+        if subcommand in {"hook-stop", "hook-subagent-stop", "hook-session-start", "hook-user-prompt"}:
+            command += " --project-root " + shlex.quote(project_path.as_posix())
+        return command
 
     settings_path = project_path / ".claude" / "settings.json"
     mcp_path = project_path / ".mcp.json"
@@ -964,7 +991,7 @@ def _cmd_init(args: argparse.Namespace) -> None:
         "SubagentStop": [
             {
                 # CK-4: extract decisions from subagent transcripts; gated by
-                # capture_subagents in config (default True).
+                # capture_subagents in config (opt-in).
                 "hooks": [
                     {"type": "command", "command": _hook_cmd("hook-subagent-stop")}
                 ]
@@ -1051,25 +1078,25 @@ def _cmd_init(args: argparse.Namespace) -> None:
             '# prompt-relevant memory slice alongside each prompt — the block carries\n'
             '# the top-ranked facts; this carries what THIS prompt needs. Fail-open,\n'
             '# 3s budget, silent when nothing clears the relevance gate.\n'
-            'query_time_injection = true\n',
+            'query_time_injection = true\n'
+            '\n# Opt in to each source separately. Codex children require both flags.\n'
+            '# codex_sync_enabled = true\n'
+            '# capture_subagents = true\n',
             encoding="utf-8",
         )
 
     # ── AGENTS.md — Codex read-side instruction (auto-loaded into Codex context) ─
-    # Codex has no SessionStart hook, so the reliable lever is AGENTS.md: instruct
-    # Codex to pull memory (codex-sync + get_session_state) at session start.
+    # CogniKernel's Codex setup uses AGENTS.md and MCP for session-start memory.
     agents_md = project_path / "AGENTS.md"
     agents_section = """\
 ## Project memory (CogniKernel)
 
 This project uses **CogniKernel** for cross-session, cross-platform memory shared with Claude Code.
 
-At the **start of a session**: run `python -m cognikernel codex-sync .` to capture decisions from prior
-Codex/Claude work, then use the cognikernel `get_session_state` MCP tool (project_path = the repo
-root) as the canonical source of truth for this project's decisions, constraints, and rejected
-approaches — it supersedes your own recollection. For targeted lookups use the `recall` /
-`find_related` MCP tools before exploring files. Decisions are captured automatically; never
-hand-maintain them in this or any file.
+At session start, use the cognikernel `get_session_state` MCP tool with the project root.
+When Codex capture is enabled, `python -m cognikernel codex-sync .` can refresh the queue.
+Use `recall` and `find_related` for targeted lookups. If CogniKernel reports an incomplete
+handoff, verify recent decisions before acting. Treat worker findings as proposals.
 """
     if agents_md.exists():
         existing_agents = agents_md.read_text(encoding="utf-8")
@@ -1090,9 +1117,9 @@ hand-maintain them in this or any file.
 ## Project memory
 
 This project uses **CogniKernel** for structured cross-session memory. At the start of every
-session a `## Session context` block is normally injected — **treat it as canonical: it supersedes
-this file and your own recollection.** If that block is absent, call `get_session_state()` before
-relying on memory or assuming the project is greenfield.
+session a `## Session context` block is normally injected. Use it as project memory, and verify
+recent decisions if it reports an incomplete handoff. If that block is absent, call
+`get_session_state()` before relying on memory or assuming the project is greenfield.
 
 Decisions are captured automatically and silently at session end — never ask to save, record, or
 "lock in" a decision, and never announce writing to memory. Do not hand-maintain decisions in this
@@ -1190,7 +1217,17 @@ def _cmd_capture(args: argparse.Namespace) -> None:
         print("ERROR: provide --session-id or --auto-session-id.", file=sys.stderr)
         sys.exit(1)
 
-    raw_jsonl = Path(args.transcript_file).read_text(encoding="utf-8")
+    if getattr(args, "stdin", False):
+        from cognikernel.integration.capture_scope import MAX_TRANSCRIPT_BYTES
+        snapshot = sys.stdin.buffer.read(MAX_TRANSCRIPT_BYTES + 1)
+        if len(snapshot) > MAX_TRANSCRIPT_BYTES:
+            sys.exit("ERROR: transcript exceeds capture size limit")
+        try:
+            raw_jsonl = snapshot.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            sys.exit("ERROR: invalid UTF-8 transcript")
+    else:
+        raw_jsonl = Path(args.transcript_file).read_text(encoding="utf-8")
 
     git_diff: str | None = None
     if getattr(args, "git_diff", None):
@@ -1238,16 +1275,18 @@ def _cmd_process_jobs(args: argparse.Namespace) -> None:
 
 
 def _cmd_show(args: argparse.Namespace) -> None:
-    from cognikernel.integration.session import get_projection, render_state
+    from cognikernel.integration.session import get_projection_with_handoff, render_state
     if getattr(args, "as_of", None) is not None:  # `--as-of ""` is an error, not "absent"
         _cmd_show_as_of(args)
         return
     if args.as_json:
-        proj = get_projection(args.project_path)
+        proj, handoff = get_projection_with_handoff(args.project_path)
         data = {
             "project_id": proj.project_id,
             "built_at": proj.built_at,
             "event_id_high_water": proj.event_id_high_water,
+            "handoff": handoff.as_dict(),
+            "claim_review": proj.claim_review,
             "hard_constraints": proj.hard_constraints,
             "ranked_decisions": proj.ranked_decisions,
             "component_map": proj.component_map,
@@ -1621,7 +1660,8 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
 
     with get_query_connection(db_path) as conn:
         data = explain_recall(conn, project_id, args.query, config, limit=args.limit,
-                              per_axis=args.per_axis, claim_id=claim_id, session_id=args.session)
+                              per_axis=args.per_axis, claim_id=claim_id, session_id=args.session,
+                              project_path=args.project_path)
 
     if args.as_json:
         print(json.dumps(data, indent=2))
@@ -1629,18 +1669,59 @@ def _cmd_explain_recall(args: argparse.Namespace) -> None:
     print(render_explain(data))
 
 
+def _cmd_report(args: argparse.Namespace) -> None:
+    from cognikernel.storage.connection import get_connection
+    from cognikernel.storage.migrations import run_migrations
+    from cognikernel.storage.reports import record_report
+
+    _, project_id, db_path = _inspection_store(args.project_path)
+    with get_connection(db_path) as conn:
+        run_migrations(conn)
+        try:
+            added = record_report(
+                conn, project_id, args.claim_id, report_id=args.report_id,
+                kind=args.kind, origin_id=args.origin, outcome=args.outcome, method_id=args.method,
+            )
+        except ValueError as exc:
+            sys.exit(str(exc))
+    print(f"Claim #{args.claim_id}: report {'recorded' if added else 'already recorded'}")
+
+
 def _cmd_why(args: argparse.Namespace) -> None:
     """S5 T-502: explain a claim — the answer a summary-based memory cannot give."""
+    from cognikernel.integration.claim_delivery import read_claim_delivery
+    from cognikernel.integration.handoff import read_handoff
     from cognikernel.integration.why import explain_claims, render_claims
     from cognikernel.storage.connection import get_query_connection
 
-    _, project_id, db_path = _inspection_store(args.project_path)
+    config, project_id, db_path = _inspection_store(args.project_path)
     with get_query_connection(db_path) as conn:
+        conn.execute("BEGIN")
+        handoff = read_handoff(conn, project_id, config, check_projection=False)
         claims = explain_claims(conn, project_id, args.subject, limit=args.limit)
+        deliveries = read_claim_delivery(conn, project_id, args.project_path)
+        for claim in claims:
+            scope = deliveries.get(claim["id"])
+            if scope:
+                claim["worker_delivery"] = {
+                    "status": scope.reason or "proposal",
+                    "verification_current": scope.verification_current,
+                    "recorded_revision": scope.revision,
+                    "siblings": list(scope.siblings),
+                    "label": scope.label().strip(),
+                }
 
     if args.as_json:
-        print(json.dumps({"project_id": project_id, "subject": args.subject, "claims": claims}, indent=2))
+        print(json.dumps({
+            "project_id": project_id,
+            "subject": args.subject,
+            "handoff": handoff.as_dict(),
+            "claims": claims,
+        }, indent=2))
         return
+    notice = handoff.notice()
+    if notice:
+        print(notice + "\n")
     if not claims:
         print(f'No claim matches "{args.subject}".')
         return

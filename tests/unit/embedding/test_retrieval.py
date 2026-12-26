@@ -7,20 +7,9 @@ import sqlite3
 import pytest
 
 from cognikernel.embedding.backfill import backfill_embeddings
-from cognikernel.embedding.model import is_available
 from cognikernel.embedding.retrieval import find_related, recall
-from cognikernel.storage.migrations import run_migrations
 
-pytestmark = pytest.mark.skipif(not is_available(), reason="embedding model not installed")
-
-
-@pytest.fixture
-def conn():
-    c = sqlite3.connect(":memory:")
-    c.row_factory = sqlite3.Row
-    run_migrations(c)
-    yield c
-    c.close()
+pytestmark = pytest.mark.usefixtures("embedding_model")
 
 
 def _insert(conn, eid, etype, payload, project_id="p1"):

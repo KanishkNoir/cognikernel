@@ -1,7 +1,9 @@
 """Tests for cognikernel.integration.mcp_server."""
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -36,22 +38,11 @@ def project_path(tmp_path: Path) -> Path:
 class TestGetSessionStateUnit:
     """Test the tool's logic by calling the underlying render_state directly."""
 
-    def test_returns_string(self, project_path: Path, cfg: Config) -> None:
+    def test_empty_project_renders_name(self, project_path: Path, cfg: Config) -> None:
         from cognikernel.integration.session import render_state
         init_project(project_path, config=cfg)
         result = render_state(str(project_path), config=cfg)
         assert isinstance(result, str)
-
-    def test_non_empty_for_empty_project(self, project_path: Path, cfg: Config) -> None:
-        from cognikernel.integration.session import render_state
-        init_project(project_path, config=cfg)
-        result = render_state(str(project_path), config=cfg)
-        assert len(result) > 0
-
-    def test_contains_project_name(self, project_path: Path, cfg: Config) -> None:
-        from cognikernel.integration.session import render_state
-        init_project(project_path, config=cfg)
-        result = render_state(str(project_path), config=cfg)
         assert project_path.name in result
 
     def test_reflects_session_events(self, project_path: Path, cfg: Config) -> None:
@@ -154,19 +145,12 @@ class TestQueueRecoveryPolling:
 # ── tool registration ─────────────────────────────────────────────────────────
 
 class TestToolRegistration:
-    def test_get_session_state_tool_registered(self) -> None:
+    def test_get_session_state_registered_with_required_project_path(self) -> None:
         from cognikernel.integration.mcp_server import _mcp
         import asyncio
-        tools = asyncio.run(_mcp.list_tools())
-        tool_names = [t.name for t in tools]
-        assert "get_session_state" in tool_names
-
-    def test_tool_has_project_path_parameter(self) -> None:
-        from cognikernel.integration.mcp_server import _mcp
-        import asyncio
-        tools = asyncio.run(_mcp.list_tools())
-        tool = next(t for t in tools if t.name == "get_session_state")
-        schema = tool.inputSchema
+        tools = {t.name: t for t in asyncio.run(_mcp.list_tools())}
+        assert "get_session_state" in tools
+        schema = tools["get_session_state"].inputSchema
         assert "project_path" in schema.get("properties", {})
         assert "project_path" in schema.get("required", [])
 
@@ -190,12 +174,15 @@ class TestMcpStdioProtocol:
 
     @pytest.fixture
     def mcp_proc(self, tmp_path: Path):
+        project = tmp_path / "subprocess_project"
+        project.mkdir()
         proc = subprocess.Popen(
             [sys.executable, "-m", "cognikernel.integration.cli", "mcp-serve"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(tmp_path),
+            env={**os.environ, "COGNIKERNEL_PROJECT_PATH": str(project)},
         )
         yield proc
         proc.stdin.close()
@@ -204,7 +191,9 @@ class TestMcpStdioProtocol:
         except subprocess.TimeoutExpired:
             proc.kill()
 
-    def test_initialize_response(self, mcp_proc: subprocess.Popen) -> None:
+    def test_initialize_list_and_call_get_session_state(
+        self, mcp_proc: subprocess.Popen, tmp_path: Path
+    ) -> None:
         resp = self._rpc(
             mcp_proc,
             "initialize",
@@ -221,52 +210,105 @@ class TestMcpStdioProtocol:
         assert "protocolVersion" in resp["result"]
         assert resp["result"]["serverInfo"]["name"] == "cognikernel"
 
-    def test_tools_list_contains_get_session_state(self, mcp_proc: subprocess.Popen) -> None:
-        self._rpc(
-            mcp_proc,
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "0.0.1"},
-            },
-            rpc_id=1,
-        )
         self._notify(mcp_proc, "notifications/initialized", {})
         resp = self._rpc(mcp_proc, "tools/list", {}, rpc_id=2)
+        assert resp["id"] == 2
         assert "result" in resp
         tool_names = [t["name"] for t in resp["result"]["tools"]]
         assert "get_session_state" in tool_names
 
-    def test_tools_call_returns_text_content(
-        self, mcp_proc: subprocess.Popen, tmp_path: Path
-    ) -> None:
         project_path = tmp_path / "subprocess_project"
-        project_path.mkdir()
-
-        self._rpc(
-            mcp_proc,
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "0.0.1"},
-            },
-            rpc_id=1,
-        )
-        self._notify(mcp_proc, "notifications/initialized", {})
         resp = self._rpc(
             mcp_proc,
             "tools/call",
             {"name": "get_session_state", "arguments": {"project_path": str(project_path)}},
             rpc_id=3,
         )
+        assert resp["id"] == 3
         assert "result" in resp, f"Expected result, got: {resp}"
+        assert not resp["result"].get("isError"), resp
         content = resp["result"]["content"]
         assert len(content) > 0
         assert content[0]["type"] == "text"
         assert isinstance(content[0]["text"], str)
         assert len(content[0]["text"]) > 0
+        denied = self._rpc(
+            mcp_proc, "tools/call",
+            {"name": "get_session_state", "arguments": {"project_path": str(tmp_path)}},
+            rpc_id=4,
+        )
+        assert denied["result"]["isError"]
+        assert "Project access denied" in denied["result"]["content"][0]["text"]
+        assert str(tmp_path) not in denied["result"]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("old,new", [("Redis", "PostgreSQL"), ("PostgreSQL", "Redis")])
+def test_handoff_over_mcp_with_stopped_worker(project_path, monkeypatch, old, new):
+    """One connected MCP client should see a correction waiting, failed and replayed."""
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from pydantic import AnyUrl
+
+    from cognikernel.integration.mcp_server import _mcp
+    from cognikernel.integration.session import process_jobs, session_capture
+    from cognikernel.storage.connection import get_connection, get_db_path
+    from cognikernel.storage.jobs import fail_job, replay_dead_letter
+
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(project_path))
+    monkeypatch.setattr("cognikernel.delta.merge._store_event_embedding", lambda *args: None)
+    cfg = Config.load(project_path=project_path)
+    pid = init_project(project_path, config=cfg)
+    db = get_db_path(cfg, pid)
+    marker = "[CogniKernel handoff incomplete]"
+
+    def capture(session_id, choice):
+        text = f"We decided to use {choice} for the production cache."
+        line = json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+        return session_capture(project_path, session_id, line + "\n", config=cfg)["job_id"]
+
+    async def read_memory(client):
+        texts = {}
+        for name in ("get_session_state", "recall", "find_related"):
+            args = {"project_path": str(project_path)}
+            if name != "get_session_state":
+                args["query"] = "production cache"
+            response = await client.call_tool(name, args)
+            assert not response.isError, response
+            texts[name] = response.content[0].text
+        for section in ("state", "decisions", "constraints", "threads", "graveyard"):
+            uri = AnyUrl(f"cognikernel://project/{pid}/{section}")
+            response = await client.read_resource(uri)
+            texts[section] = response.contents[0].text
+        return texts
+
+    async def check():
+        # Use real protocol handlers without run() starting its queue-drainer thread.
+        async with create_connected_server_and_client_session(_mcp) as client:
+            capture("original", old)
+            assert process_jobs(project_path, config=cfg)["processed"] == 1
+            job_id = capture("correction", new)
+            pending = await read_memory(client)
+            for surface, text in pending.items():
+                assert text.count(marker) == 1 and "await processing" in text, surface
+                assert new not in text, surface
+                if old in text:
+                    assert text.index(marker) < text.index(old), surface
+
+            with get_connection(db) as conn:
+                fail_job(conn, job_id, "POISON_INPUT", "private failure details")
+            for surface, text in (await read_memory(client)).items():
+                assert marker in text and "failed" in text, surface
+                assert "private failure details" not in text, surface
+            with get_connection(db) as conn:
+                replay_dead_letter(conn, job_id)
+            assert "await processing" in (await read_memory(client))["recall"]
+            assert process_jobs(project_path, config=cfg)["processed"] == 1
+            ready = await read_memory(client)
+            for surface, text in ready.items():
+                assert marker not in text, (surface, text)
+            for surface in ("get_session_state", "state", "recall", "decisions"):
+                assert new in ready[surface], (surface, ready[surface])
+
+    asyncio.run(check())
 
 
 # ── tool guidance in the MCP instructions (S4 T-405) ──────────────────────────
@@ -306,6 +348,7 @@ class TestToolGuidanceInstructions:
 
         for guidance in ("eager", "lean"):
             text = _server_instructions(guidance)
+            assert "[CogniKernel handoff incomplete]" in text
             assert "canonical source of truth" in text
             assert "RAW, UNBUDGETED, UNRANKED" in text
             assert "Do not write decisions" in text

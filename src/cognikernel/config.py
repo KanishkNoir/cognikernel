@@ -8,7 +8,7 @@ from pathlib import Path
 
 _log = logging.getLogger("cognikernel.config")
 
-EXPECTED_SCHEMA_VERSION: int = 27
+EXPECTED_SCHEMA_VERSION: int = 28
 EXPECTED_PROJECTION_VERSION: int = 1
 
 VALID_HOOK_POLICIES = frozenset({"advisory", "strict"})
@@ -150,9 +150,9 @@ class Config:
     pretool_max_surface: int = 1         # priority-ranking surfaces the RIGHT one, so cap 1 keeps volume calibrated
     pretool_bm25_rank_max: int = 1       # DEPRECATED (parsed, no longer gates)
     # When True, SubagentStop fires the extraction pipeline on the subagent's
-    # transcript and merges decisions into the parent project DB. Default ON once
-    # SubagentStop is wired in settings.json (register hook-subagent-stop).
-    capture_subagents: bool = True
+    # transcript and merges decisions into the parent project DB. Registering
+    # a hook does not grant permission to read worker transcripts.
+    capture_subagents: bool = False
 
     # Controls whether the *semantic axis fires for auto-supersession* (the
     # precision-risky path). Default OFF: real-data validation showed cosine alone
@@ -188,7 +188,7 @@ class Config:
     # Codex session's decisions travel back into the shared store. Fail-open: if the
     # dir is absent or this is off, sync is a no-op. codex_home overrides the root
     # (else $CODEX_HOME or ~/.codex); the scan window bounds rescan cost.
-    codex_sync_enabled: bool = True
+    codex_sync_enabled: bool = False
     codex_home: Path | None = None
     codex_scan_window_days: int = 30
     # Optional stable identity shared by multiple checkouts or OS-specific mount

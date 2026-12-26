@@ -1,0 +1,137 @@
+{
+  "description": "Live Codex subagents ran the recorded commands and submitted their claims. The records were adapted to rollout JSONL and replayed into a disposable CogniKernel store.",
+  "fixture_sha256": "e39467a56df9c320adaef1722d523fa904f4568e36a6a8e2898b17e8ab8469f0",
+  "workers": [
+    {
+      "worker": "brief-a",
+      "command": "Get-Content -LiteralPath brief.txt",
+      "exit_code": 0,
+      "stdout": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes.\n",
+      "claim": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes."
+    },
+    {
+      "worker": "brief-b",
+      "command": "Get-Content -LiteralPath brief.txt",
+      "exit_code": 0,
+      "stdout": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes.\n",
+      "claim": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes."
+    },
+    {
+      "worker": "upgrade",
+      "command": "python -m pytest -q tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence",
+      "exit_code": 0,
+      "stdout": ".                                                                        [100%]\n1 passed in 1.26s\n",
+      "claim": "tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes."
+    },
+    {
+      "worker": "fresh",
+      "command": "python -m pytest -q tests/unit/storage/test_migrations.py::test_fresh_schema_and_idempotency",
+      "exit_code": 0,
+      "stdout": ".                                                                        [100%]\n1 passed in 0.77s\n",
+      "claim": "tests/unit/storage/test_migrations.py::test_fresh_schema_and_idempotency passes."
+    }
+  ],
+  "stages": {
+    "repeated": {
+      "checks": 0,
+      "repeats": 2,
+      "unknown": 0,
+      "disputes": 0,
+      "methods": 0,
+      "reproductions": 0,
+      "status": "repeated",
+      "unknown_methods": 0,
+      "credit": 0,
+      "reports": [
+        {
+          "report_id": "auto/b653a95af22696d7e0c95bc81fe0f9fd",
+          "origin_id": "file/50f45123110e609b45a4d3393b5cf9f8",
+          "method_id": null,
+          "kind": "repeat",
+          "outcome": "support",
+          "recorded_at": 1797827979874,
+          "source_evidence_id": 1,
+          "worker_id": "brief-a"
+        },
+        {
+          "report_id": "auto/7cbd590e6023a7959e3bc857a2c78900",
+          "origin_id": "file/50f45123110e609b45a4d3393b5cf9f8",
+          "method_id": null,
+          "kind": "repeat",
+          "outcome": "support",
+          "recorded_at": 1797827981718,
+          "source_evidence_id": 2,
+          "worker_id": "brief-b"
+        }
+      ]
+    },
+    "upgrade": {
+      "checks": 1,
+      "repeats": 2,
+      "unknown": 0,
+      "disputes": 0,
+      "methods": 1,
+      "reproductions": 0,
+      "status": "checked",
+      "unknown_methods": 0,
+      "credit": 1,
+      "reports": [
+        {
+          "report_id": "auto/b653a95af22696d7e0c95bc81fe0f9fd",
+          "origin_id": "file/50f45123110e609b45a4d3393b5cf9f8",
+          "method_id": null,
+          "kind": "repeat",
+          "outcome": "support",
+          "recorded_at": 1797827979874,
+          "source_evidence_id": 1,
+          "worker_id": "brief-a"
+        },
+        {
+          "report_id": "auto/7cbd590e6023a7959e3bc857a2c78900",
+          "origin_id": "file/50f45123110e609b45a4d3393b5cf9f8",
+          "method_id": null,
+          "kind": "repeat",
+          "outcome": "support",
+          "recorded_at": 1797827981718,
+          "source_evidence_id": 2,
+          "worker_id": "brief-b"
+        },
+        {
+          "report_id": "auto/80ea456c444f9f0a4d5b3bf2ea9e318f",
+          "origin_id": "pytest/3a7e21010afcf597b54c56290864b244",
+          "method_id": "pytest/56c33250551b0616ff6613d58a762cba",
+          "kind": "check",
+          "outcome": "support",
+          "recorded_at": 1797827982885,
+          "source_evidence_id": 3,
+          "worker_id": "upgrade"
+        }
+      ]
+    },
+    "fresh": {
+      "checks": 1,
+      "repeats": 0,
+      "unknown": 0,
+      "disputes": 0,
+      "methods": 1,
+      "reproductions": 0,
+      "status": "checked",
+      "unknown_methods": 0,
+      "credit": 1,
+      "reports": [
+        {
+          "report_id": "auto/c7a44880b5d39ed06377e67be3fd4d6f",
+          "origin_id": "pytest/0d7b640843638192cbc14ee663940710",
+          "method_id": "pytest/1ad07b5ba7f8c35d8f7f6931e30ccc10",
+          "kind": "check",
+          "outcome": "support",
+          "recorded_at": 1797827984270,
+          "source_evidence_id": 4,
+          "worker_id": "fresh"
+        }
+      ]
+    }
+  },
+  "audit": "#1  CONSTRAINT_SOFT  active  ·  session 1 of 3  ·  2026-12-21 10:09\n  tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes\n  rationale    none recorded\n  authority    assistant_decided · confidence not recorded · mentioned 3x\n  verification checked · 1 supporting check · 1 independent method · 0 reproductions · 0 checks with unknown method · 2 repeats · 0 unknown origins · 0 disputes\n               auto/b653a95af22696d7e0c95bc81fe0f9fd · repeat · support · origin file/50f45123110e609b45a4d3393b5cf9f8 · evidence #1\n               auto/7cbd590e6023a7959e3bc857a2c78900 · repeat · support · origin file/50f45123110e609b45a4d3393b5cf9f8 · evidence #2\n               auto/80ea456c444f9f0a4d5b3bf2ea9e318f · check · support · origin pytest/3a7e21010afcf597b54c56290864b244 · method pytest/56c33250551b0616ff6613d58a762cba · evidence #3\n  admission    admitted · no gate annotation\n  importance   weight 0.54 · rank 1 of 1 decisions\n               = base 0.50 (CONSTRAINT_SOFT) × recency 1.00 (0 sessions ago) × repetition 1.21 (baseline + 1 independent method)\n                 × centrality 1.00 (no files) × activity 1.00 (no files) × type 0.90\n                 × quality 1.00 (no demotes)\n               stored weight 1.30 is not what ranks it\n  source       assistant: \"tests/reliability/test_migration_023.py::test_v22_upgrade_preserves_evidence_references_and_sequence passes.\"\n               located in evidence #1 · session 1 of 3 · captured 2026-12-21 10:09\n  extraction   legacy · sentence offsets not recorded by this extractor\n               codex_rollout · legacy\n  commit       not recorded\n  history      none — nothing replaced it and it replaced nothing\n\n#2  CONSTRAINT_SOFT  active  ·  session 4 of 4  ·  2026-12-21 10:09\n  tests/unit/storage/test_migrations.py::test_fresh_schema_and_idempotency passes\n  rationale    none recorded\n  authority    assistant_decided · confidence not recorded · mentioned 1x\n  verification checked · 1 supporting check · 1 independent method · 0 reproductions · 0 checks with unknown method · 0 repeats · 0 unknown origins · 0 disputes\n               auto/c7a44880b5d39ed06377e67be3fd4d6f · check · support · origin pytest/0d7b640843638192cbc14ee663940710 · method pytest/1ad07b5ba7f8c35d8f7f6931e30ccc10 · evidence #4\n  admission    admitted · no gate annotation\n  importance   weight 0.54 · rank 2 of 2 decisions\n               = base 0.50 (CONSTRAINT_SOFT) × recency 1.00 (0 sessions ago) × repetition 1.21 (baseline + 1 independent method)\n                 × centrality 1.00 (no files) × activity 1.00 (no files) × type 0.90\n                 × quality 1.00 (no demotes)\n               stored weight 1.00 is not what ranks it\n  source       assistant: \"tests/unit/storage/test_migrations.py::test_fresh_schema_and_idempotency passes.\"\n               located in evidence #4 · session 4 of 4 · captured 2026-12-21 10:09\n  extraction   legacy · sentence offsets not recorded by this extractor\n               codex_rollout · legacy\n  commit       not recorded\n  history      none — nothing replaced it and it replaced nothing",
+  "unchanged_replay_jobs": 0
+}

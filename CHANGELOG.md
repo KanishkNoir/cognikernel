@@ -9,6 +9,73 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Swarm evidence and audit
+
+- Track the origin of worker reports, unverified claims, independent test
+  methods, reproductions, and disputes. Repetition of a shared brief or file
+  remains visible without inflating independent verification credit.
+- Derive attribution from supported host transcript tool calls and their
+  observed results. CogniKernel correlates evidence with the named assertion,
+  project, swarm, and recorded Git revision.
+- Expose the underlying reports, evidence origins, method counts and outcomes
+  through `cognikernel why` and its JSON output.
+
+### Worker conflicts and revisions
+
+- Keep competing worker proposals and their scoped reports available for audit.
+  Current memory withholds unresolved alternatives, gives recorded user decisions
+  precedence, and qualifies checks with their recorded Git revision.
+- Keep worker proposals separate from policy and component state. Older or dirty
+  checkouts cannot lend current verification credit. Rebuild cached projections
+  on first use with the new format.
+
+### Handoff readiness
+
+- Session context, MCP memory, and prompt injection flag incomplete handoffs
+  before presenting prior claims. Checks cover recorded evidence, extraction
+  jobs, merge receipts, and final acknowledgements in the same read snapshot.
+- `show --json`, `why --json`, and `explain-recall --json` expose the handoff
+  status, capture counts, and disabled capture routes. This uses the existing
+  schema and separates projection freshness from capture processing.
+
+### Capture permissions and attribution
+
+- Codex rollout scanning and child transcript capture now require explicit opt-in
+  through `codex_sync_enabled` and `capture_subagents`. Both default to `false`.
+  Disabling capture affects future ingestion. Stored evidence and existing jobs
+  remain available.
+- Rerun `cognikernel init .` to refresh managed Claude hooks and MCP registration,
+  then restart the hosts. The MCP server limits tools and resources to its bound
+  project. Capture rejects conflicting worker ownership, and retries preserve
+  separate evidence occurrences for different workers even when the bytes match.
+
+### Schema 28 swarm upgrade and rollback
+
+Version 0.3.0 introduces schema 28. Version 0.2.0 supports schema 27.
+Check the runtime used by each writer before opening any shared store.
+
+1. Stop the CLI, hooks and MCP workers for the project. Make and verify a
+   standalone SQLite backup as described [below](#schema-27-upgrade-and-rollback).
+   Keep the original transcripts. Test the upgrade against a copy first.
+2. Use v0.3.0 for every writer. The first store setup runs
+   the published migrations through 027 and adds swarm evidence in 028.
+   It clears cached rankings so they can be rebuilt with independent checks.
+   Existing merge receipts and their recorded policy stay intact.
+3. Earlier experimental swarm databases used versions 23–25 for unrelated
+   tables. The upgrader recognizes those layouts, applies the missing release
+   migrations, and copies the reports and observations in one transaction.
+   A missing method remains unknown. Earlier captures that already lost
+   worker identity cannot be reconstructed from a shared evidence row.
+   If the layout is mixed or unfamiliar, keep the database for inspection
+   and restore a known backup. Never edit the schema version by hand.
+4. Verify database integrity, drain queued captures and check a known claim
+   with `cognikernel why . <id> --json`. To roll back, stop writers, retain
+   the upgraded store and restore the verified snapshot into a separate
+   data directory. Use the matching old runtime on the restored copy only.
+   Changes after the snapshot require separate recovery.
+
 ## [0.2.0]
 
 ### Schema 27 upgrade and rollback

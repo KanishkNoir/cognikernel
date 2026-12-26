@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognikernel"
-version = "0.2.0"
-description = "CogniKernel — persistent, structured project memory for Claude Code and Codex"
+version = "0.3.0"
+description = "CogniKernel — local project memory and agent swarm auditing for Claude Code and Codex"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Kanishk Singh" }]

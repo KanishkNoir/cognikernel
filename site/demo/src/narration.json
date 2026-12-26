@@ -1,0 +1,15 @@
+[
+  {"start": 380, "end": 4700, "text": "You close your laptop halfway through a pull request."},
+  {"start": 5400, "end": 10700, "text": "The code is saved. The reasoning is in yesterday's chat."},
+  {"start": 11350, "end": 15500, "text": "Next morning, you open a new chat on the same repo."},
+  {"start": 15850, "end": 18700, "text": "Where were you, and what still needs checking?"},
+  {"start": 19380, "end": 24650, "text": "CogniKernel gives your project a memory that carries across coding sessions."},
+  {"start": 25400, "end": 30650, "text": "Yesterday I worked in Claude. Today I can open Codex."},
+  {"start": 31350, "end": 36100, "text": "On the same repo, Codex can read that project memory."},
+  {"start": 36380, "end": 42750, "text": "It gets back the rule, the test plan, and the approach we ruled out."},
+  {"start": 43350, "end": 47700, "text": "Now four agents review the same change."},
+  {"start": 48050, "end": 52670, "text": "One tests an upgrade with data. Another tests a fresh install."},
+  {"start": 53300, "end": 58200, "text": "Two agents repeat the same note. Their reports go back to one source."},
+  {"start": 58550, "end": 65720, "text": "CogniKernel shows what each agent did, what they tested, and where the evidence came from."},
+  {"start": 66275, "end": 71350, "text": "Pick up where you left off. See what got checked. CogniKernel."}
+]

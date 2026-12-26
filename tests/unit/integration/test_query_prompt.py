@@ -48,6 +48,26 @@ def test_empty_store_silent(tmp_path: Path, monkeypatch) -> None:
     assert recall_for_prompt(proj, "what database should we use") == ""
 
 
+def test_pending_warning_has_priority_over_claims_and_does_not_consume_ledger(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from cognikernel.config import Config
+    from cognikernel.integration.handoff import HANDOFF_INCOMPLETE
+    from cognikernel.integration.session import session_capture
+
+    proj, pid, db = _project(tmp_path, monkeypatch)
+    _insert(db, pid, "rate limit counters live in Redis because multiple gateway instances share a budget")
+    session_capture(proj, "correction", '{"content":"private correction"}')
+    prompt = "implement the rate limit counters for gateway instances"
+    warning = recall_for_prompt(proj, "unrelated", session_id="reader")
+    assert warning.startswith(HANDOFF_INCOMPLETE) and "private correction" not in warning
+    tight = replace(Config.load(project_path=proj), query_injection_max_tokens=(len(warning) + 3) // 4)
+    assert recall_for_prompt(proj, prompt, config=tight, session_id="reader") == warning
+    full = recall_for_prompt(proj, prompt, session_id="reader")
+    assert full.startswith(warning) and "Redis" in full
+    assert recall_for_prompt(proj, prompt, session_id="reader") == warning
+
+
 def test_exception_silent() -> None:
     """Never raises — silence on any error path."""
     with patch("cognikernel.integration.query._resolve", side_effect=RuntimeError("boom")):

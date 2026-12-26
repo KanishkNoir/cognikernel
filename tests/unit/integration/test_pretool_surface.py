@@ -167,6 +167,35 @@ def test_surface_recorded_on_pretool_channel(tmp_path: Path, monkeypatch) -> Non
     assert second == ""
 
 
+def test_pending_handoff_qualifies_only_matching_edits_and_preserves_allow(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from cognikernel.config import Config
+    from cognikernel.integration.handoff import HANDOFF_INCOMPLETE
+    from cognikernel.integration.hooks import _pretool_edit
+    from cognikernel.integration.session import session_capture
+
+    proj, pid, db = _project(tmp_path, monkeypatch)
+    _insert(db, pid, "never store money values as float, use integer cents", etype="CONSTRAINT_HARD")
+    session_capture(proj, "correction", '{"content":"private correction"}')
+    diff = "amount = float(cents) / 100  # money value stored as float column"
+    tight = replace(Config.load(project_path=proj), query_injection_max_tokens=50)
+    assert surface_prohibitions_for_edit(proj, diff, config=tight, session_id="reader") == ""
+
+    def edit(text):
+        _pretool_edit({"tool_name": "Edit", "cwd": proj, "session_id": "reader",
+                       "tool_input": {"new_string": text}})
+        result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+        assert result["permissionDecision"] == "allow"
+        return result.get("additionalContext")
+
+    assert edit("print('hello')") is None
+    warning = edit(diff)
+    assert warning.startswith(HANDOFF_INCOMPLETE) and "integer cents" in warning
+    assert "private correction" not in warning
+    assert edit(diff) is None
+
+
 def test_disabled_by_config(tmp_path: Path, monkeypatch) -> None:
     proj, pid, db = _project(tmp_path, monkeypatch)
     _insert(db, pid, "do not use in-process counters; use Redis",

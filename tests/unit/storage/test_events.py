@@ -59,13 +59,10 @@ class TestEventValidation:
 # ── insert_event ─────────────────────────────────────────────────────────────
 
 class TestInsertEvent:
-    def test_returns_positive_int(self, conn: sqlite3.Connection) -> None:
-        row_id = insert_event(conn, make_event())
-        assert isinstance(row_id, int) and row_id > 0
-
     def test_persists_all_fields(self, conn: sqlite3.Connection) -> None:
         e = make_event(weight=0.75)
         row_id = insert_event(conn, e)
+        assert isinstance(row_id, int) and row_id > 0
         stored = get_event_by_id(conn, row_id)
         assert stored is not None
         assert stored.project_id == "proj1"
@@ -74,31 +71,15 @@ class TestInsertEvent:
         assert stored.payload == e.payload
         assert stored.content_hash == "abc123"
 
-    def test_duplicate_increments_mention_count(self, conn: sqlite3.Connection) -> None:
-        e = make_event()
-        insert_event(conn, e)
-        insert_event(conn, e)
+    def test_duplicate_updates_original_mention_count_and_weight(self, conn: sqlite3.Connection) -> None:
+        e = make_event(weight=1.0)
+        row_id = insert_event(conn, e)
+        assert insert_event(conn, e) == row_id
         stored = conn.execute(
-            "SELECT mention_count FROM events WHERE project_id=? AND content_hash=?",
-            ("proj1", "abc123"),
+            "SELECT mention_count, weight FROM events WHERE id=?", (row_id,)
         ).fetchone()
         assert stored["mention_count"] == 2
-
-    def test_duplicate_increments_weight(self, conn: sqlite3.Connection) -> None:
-        e = make_event(weight=1.0)
-        insert_event(conn, e)
-        insert_event(conn, e)
-        stored = conn.execute(
-            "SELECT weight FROM events WHERE project_id=? AND content_hash=?",
-            ("proj1", "abc123"),
-        ).fetchone()
         assert stored["weight"] == pytest.approx(1.0 + WEIGHT_INCREMENT_ON_DEDUP)
-
-    def test_duplicate_returns_same_id(self, conn: sqlite3.Connection) -> None:
-        e = make_event()
-        id1 = insert_event(conn, e)
-        id2 = insert_event(conn, e)
-        assert id1 == id2
 
     def test_different_projects_same_hash_both_stored(self, conn: sqlite3.Connection) -> None:
         e1 = make_event(project_id="proj1")
@@ -122,13 +103,6 @@ class TestMarkSuperseded:
         row = conn.execute("SELECT superseded_by FROM events WHERE id=?", (id1,)).fetchone()
         assert row["superseded_by"] == id2
 
-    def test_superseded_event_excluded_from_projection(self, conn: sqlite3.Connection) -> None:
-        id1 = insert_event(conn, make_event(content_hash="old"))
-        id2 = insert_event(conn, make_event(content_hash="new"))
-        mark_superseded(conn, id1, by_id=id2)
-        events = get_events_for_projection(conn, "proj1")
-        assert all(e.id != id1 for e in events)
-
     def test_refuses_two_cycle(self, conn: sqlite3.Connection) -> None:
         """mark_superseded(id1, id2) then mark_superseded(id2, id1) must not
         form a cycle — that drops BOTH rows out of every live query since they
@@ -147,13 +121,6 @@ class TestMarkSuperseded:
 # ── set_superseded_by ────────────────────────────────────────────────────────
 
 class TestSetSupersededBy:
-    def test_writes_link_and_returns_true(self, conn: sqlite3.Connection) -> None:
-        id1 = insert_event(conn, make_event(content_hash="old"))
-        id2 = insert_event(conn, make_event(content_hash="new"))
-        assert set_superseded_by(conn, id1, id2) is True
-        row = conn.execute("SELECT superseded_by FROM events WHERE id=?", (id1,)).fetchone()
-        assert row["superseded_by"] == id2
-
     def test_refuses_self_link(self, conn: sqlite3.Connection) -> None:
         id1 = insert_event(conn, make_event(content_hash="old"))
         assert set_superseded_by(conn, id1, id1) is False
@@ -164,11 +131,13 @@ class TestSetSupersededBy:
         id1 = insert_event(conn, make_event(content_hash="old"))
         id2 = insert_event(conn, make_event(content_hash="new"))
         assert set_superseded_by(conn, id1, id2) is True
+        row1 = conn.execute("SELECT superseded_by FROM events WHERE id=?", (id1,)).fetchone()
+        assert row1["superseded_by"] == id2
         assert set_superseded_by(conn, id2, id1) is False
         row2 = conn.execute("SELECT superseded_by FROM events WHERE id=?", (id2,)).fetchone()
         assert row2["superseded_by"] is None
 
-    def test_refuses_three_node_cycle(self, conn: sqlite3.Connection) -> None:
+    def test_allows_chain_but_refuses_three_node_cycle(self, conn: sqlite3.Connection) -> None:
         """A->B, B->C already exist; closing C->A would form a 3-cycle that
         drops A, B, and C out of every live query. Must be refused even
         though C does not point directly back to A (the finding's original
@@ -178,24 +147,13 @@ class TestSetSupersededBy:
         cid = insert_event(conn, make_event(content_hash="c"))
         assert set_superseded_by(conn, a, b) is True   # a -> b
         assert set_superseded_by(conn, b, cid) is True  # b -> c
+        links = conn.execute("SELECT id, superseded_by FROM events").fetchall()
+        assert dict(links) == {a: b, b: cid, cid: None}
         assert set_superseded_by(conn, cid, a) is False  # c -> a would close the loop
 
         for node, expected in ((a, b), (b, cid), (cid, None)):
             row = conn.execute("SELECT superseded_by FROM events WHERE id=?", (node,)).fetchone()
             assert row["superseded_by"] == expected
-
-    def test_allows_a_genuine_chain(self, conn: sqlite3.Connection) -> None:
-        """A->B->C is a legitimate chain of restatements (A superseded by B,
-        B later superseded by C) and must NOT be treated as a cycle."""
-        a = insert_event(conn, make_event(content_hash="a"))
-        b = insert_event(conn, make_event(content_hash="b"))
-        cid = insert_event(conn, make_event(content_hash="c"))
-        assert set_superseded_by(conn, a, b) is True
-        assert set_superseded_by(conn, b, cid) is True
-        row_a = conn.execute("SELECT superseded_by FROM events WHERE id=?", (a,)).fetchone()
-        row_b = conn.execute("SELECT superseded_by FROM events WHERE id=?", (b,)).fetchone()
-        assert row_a["superseded_by"] == b
-        assert row_b["superseded_by"] == cid
 
     def test_pre_existing_unrelated_cycle_does_not_block_other_writes(
         self, conn: sqlite3.Connection
@@ -227,15 +185,12 @@ class TestSetSupersededBy:
 # ── mark_archived ─────────────────────────────────────────────────────────────
 
 class TestMarkArchived:
-    def test_sets_archived_flag(self, conn: sqlite3.Connection) -> None:
+    def test_archiving_sets_flag_and_excludes_event_from_projection(self, conn: sqlite3.Connection) -> None:
         row_id = insert_event(conn, make_event())
         mark_archived(conn, row_id)
         row = conn.execute("SELECT archived FROM events WHERE id=?", (row_id,)).fetchone()
         assert row["archived"] == 1
 
-    def test_archived_event_excluded_from_projection(self, conn: sqlite3.Connection) -> None:
-        row_id = insert_event(conn, make_event())
-        mark_archived(conn, row_id)
         events = get_events_for_projection(conn, "proj1")
         assert len(events) == 0
 
@@ -288,21 +243,11 @@ class TestGetEventsForProjection:
         assert all(e.id != id1 for e in events)
         assert any(e.id == id2 for e in events)
 
-    def test_respects_after_id_for_delta(self, conn: sqlite3.Connection) -> None:
-        for i in range(5):
-            insert_event(conn, make_event(content_hash=f"h{i}"))
-        all_events = get_events_for_projection(conn, "proj1")
-        cutoff = all_events[1].id
-        delta = get_events_for_projection(conn, "proj1", after_id=cutoff)
-        assert len(delta) == 3
-        assert all(e.id > cutoff for e in delta)
-
-    def test_ordered_by_id_ascending(self, conn: sqlite3.Connection) -> None:
-        for i in range(5):
-            insert_event(conn, make_event(content_hash=f"h{i}"))
-        events = get_events_for_projection(conn, "proj1")
-        ids = [e.id for e in events]
-        assert ids == sorted(ids)
+    def test_projection_and_delta_return_ids_in_ascending_order(self, conn: sqlite3.Connection) -> None:
+        ids = [insert_event(conn, make_event(content_hash=f"h{i}")) for i in range(5)]
+        assert [e.id for e in get_events_for_projection(conn, "proj1")] == sorted(ids)
+        delta = get_events_for_projection(conn, "proj1", after_id=ids[1])
+        assert [e.id for e in delta] == ids[2:]
 
     def test_empty_for_unknown_project(self, conn: sqlite3.Connection) -> None:
         insert_event(conn, make_event(project_id="proj1"))

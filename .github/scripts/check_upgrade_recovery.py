@@ -93,7 +93,7 @@ def _verify_upgrade(project: Path, codex_home: Path) -> None:
     from cognikernel.integration.session_start import handle_session_start
     from cognikernel.storage.connection import get_db_path, get_readonly_connection
 
-    config = replace(Config.load(project_path=project), codex_home=codex_home)
+    config = replace(Config.load(project_path=project), codex_home=codex_home, codex_sync_enabled=True)
     legacy_db, = config.projects_dir.glob("*.db")
     with get_readonly_connection(legacy_db) as conn:
         version_query = "SELECT value FROM meta WHERE key='schema_version'"
@@ -205,6 +205,7 @@ def main() -> None:
         codex_home = root / "codex"
         os.environ.update(
             COGNIKERNEL_DIR=str(root / "data"),
+            COGNIKERNEL_PROJECT_PATH=str(project),
             COGNIKERNEL_DISABLE_AUTO_WARM="1",
             COGNIKERNEL_EXTRACTOR="legacy",
             CLAUDE_CONFIG_DIR=str(root / "claude"),

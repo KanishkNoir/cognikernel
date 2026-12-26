@@ -107,3 +107,15 @@ class TestHybridCandidates:
         assert by_id[ids[0]]["dense_rank"] == 2 and by_id[ids[0]]["bm25_rank"] is not None
         assert by_id[ids[5]]["cosine"] == 0.71
         assert candidates["fused"][0]["id"] == ids[0]  # on both axes, so it fuses highest
+
+    def test_withheld_rows_consume_neither_axis_rank_nor_limit(self, conn, monkeypatch):
+        rows = [{"id": i, "event_type": "DECISION", "score": 0.8} for i in range(17)]
+        monkeypatch.setattr("cognikernel.embedding.model.is_ready", lambda: True)
+        monkeypatch.setattr("cognikernel.embedding.model.warm", lambda: None)
+        monkeypatch.setattr("cognikernel.embedding.retrieval.recall", lambda *a, k: rows[:k])
+        monkeypatch.setattr("cognikernel.storage.fts.bm25_search", lambda *a, n: rows[:n])
+
+        result = hybrid_candidates(conn, PID, "retry", n_per_axis=1, excluded_ids=set(range(16)))
+        assert result["withheld"] == list(range(16))
+        hit, = result["fused"]
+        assert (hit["id"], hit["dense_rank"], hit["bm25_rank"]) == (16, 1, 1)

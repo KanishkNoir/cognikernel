@@ -14,193 +14,87 @@ from cognikernel.storage.migrations import (
 )
 
 
-def _fresh_conn(tmp_path: Path, name: str = "test.db"):
-    db_path = tmp_path / name
-    conn = get_connection(db_path).__enter__()
-    return conn, db_path
+@pytest.mark.parametrize("version", [22, 27])
+def test_evidence_upgrade_invalidates_ranking_without_discarding_history(tmp_path, monkeypatch, version):
+    from cognikernel.storage import migrations
+    from cognikernel.storage.projections import Projection, load_or_rebuild, needs_rebuild, save_projection
 
-
-class TestInitialMigration:
-    def test_creates_events_table(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
+    old_dir = tmp_path / f"v{version}"
+    old_dir.mkdir()
+    for sql in migrations._MIGRATIONS_DIR.glob("*.sql"):
+        if int(sql.name.split("_")[0]) <= version:
+            (old_dir / sql.name).write_bytes(sql.read_bytes())
+    with get_connection(tmp_path / "upgrade.db") as conn:
+        with monkeypatch.context() as patch:
+            patch.setattr(migrations, "_MIGRATIONS_DIR", old_dir)
             run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert "events" in tables
-
-    def test_creates_state_projections_table(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert "state_projections" in tables
-
-    def test_creates_extraction_failures_table(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert "extraction_failures" in tables
-
-    def test_creates_raw_evidence_tables(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert {"raw_evidence", "event_provenance"}.issubset(tables)
-
-    def test_creates_extraction_job_tables(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert {"extraction_jobs", "extraction_job_acks"}.issubset(tables)
-
-    def test_events_table_columns(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            cols = {
-                r[1]
-                for r in conn.execute("PRAGMA table_info(events)").fetchall()
-            }
-        required = {
-            "id", "project_id", "session_id", "created_at", "event_type",
-            "payload", "content_hash", "weight", "mention_count",
-            "superseded_by", "archived", "evidence_id",
-        }
-        assert required.issubset(cols)
-
-    def test_raw_evidence_columns(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            cols = {
-                r[1]
-                for r in conn.execute("PRAGMA table_info(raw_evidence)").fetchall()
-            }
-        required = {
-            "id", "project_id", "session_id", "source_type", "source_path",
-            "captured_at", "content_sha256", "content_encoding",
-            "content_blob", "original_size_bytes", "stored_size_bytes",
-            "metadata",
-        }
-        assert required.issubset(cols)
-
-    def test_extraction_jobs_columns(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            cols = {
-                r[1]
-                for r in conn.execute("PRAGMA table_info(extraction_jobs)").fetchall()
-            }
-        required = {
-            "id", "project_id", "session_id", "evidence_id", "trace_id",
-            "job_category", "stage", "state", "failure_class", "last_error",
-            "claimed_by", "claimed_at", "attempts", "max_attempts",
-            "soft_timeout_ms", "hard_timeout_ms", "created_at", "updated_at",
-        }
-        assert required.issubset(cols)
-
-    def test_state_projections_columns(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "m.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            cols = {
-                r[1]
-                for r in conn.execute("PRAGMA table_info(state_projections)").fetchall()
-            }
-        required = {
-            "project_id", "built_at", "event_id_high_water",
-            "hard_constraints", "ranked_decisions", "component_map",
-            "graveyard", "active_threads", "summary",
-        }
-        assert required.issubset(cols)
+        eid = insert_event(conn, Event(
+            "p", "agent", "DECISION", {"description": "Use SQLite for local storage"},
+            "cache", mention_count=16,
+        ))
+        save_projection(conn, Projection("p", 1, eid, ranked_decisions=[{"id": eid, "weight": 1.28}]))
+        assert not needs_rebuild(conn, "p")
+        run_migrations(conn)
+        assert needs_rebuild(conn, "p")
+        rec = load_or_rebuild(conn, "p").ranked_decisions[0]
+        assert rec["mention_count"] == 16
+        assert rec["weight"] == pytest.approx(0.7)
+        assert conn.execute("SELECT COUNT(*) FROM claim_reports").fetchone()[0] == 0
 
 
-class TestIndexes:
-    def _get_indexes(self, tmp_path: Path) -> set:
-        db_path = tmp_path / "i.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            return {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index'"
-                ).fetchall()
-            }
+def test_fresh_schema_and_idempotency(tmp_path):
+    from cognikernel.storage.migrations import _MIGRATIONS_DIR
 
-    def test_unique_content_hash_index(self, tmp_path: Path) -> None:
-        assert "idx_events_content_hash" in self._get_indexes(tmp_path)
-
-    def test_project_session_index(self, tmp_path: Path) -> None:
-        assert "idx_events_project_session" in self._get_indexes(tmp_path)
-
-    def test_project_type_archived_index(self, tmp_path: Path) -> None:
-        assert "idx_events_project_type_archived" in self._get_indexes(tmp_path)
-
-    def test_weight_index(self, tmp_path: Path) -> None:
-        assert "idx_events_weight" in self._get_indexes(tmp_path)
-
-    def test_raw_evidence_indexes(self, tmp_path: Path) -> None:
-        indexes = self._get_indexes(tmp_path)
-        assert "idx_raw_evidence_project_session" in indexes
-        assert "idx_event_provenance_evidence" in indexes
-
-    def test_extraction_job_indexes(self, tmp_path: Path) -> None:
-        indexes = self._get_indexes(tmp_path)
-        assert "idx_extraction_jobs_state_stage" in indexes
-        assert "idx_extraction_job_acks_job" in indexes
+    # A second file with the same prefix would otherwise be silently skipped.
+    versions = [int(path.stem.split("_")[0]) for path in sorted(_MIGRATIONS_DIR.glob("*.sql"))]
+    assert versions == list(range(1, EXPECTED_SCHEMA_VERSION + 1))
+    with get_connection(tmp_path / "fresh.db") as conn:
+        run_migrations(conn)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {
+            "events", "state_projections", "extraction_failures", "raw_evidence",
+            "event_provenance", "extraction_jobs", "extraction_job_acks",
+            "claim_reports", "swarm_observations",
+        } <= tables
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert {
+            "idx_events_content_hash", "idx_events_project_session", "idx_events_project_type_archived",
+            "idx_events_weight", "idx_events_superseded_at", "idx_raw_evidence_project_session",
+            "idx_event_provenance_evidence", "idx_extraction_jobs_state_stage", "idx_extraction_job_acks_job",
+        } <= indexes
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        assert int(meta["schema_version"]) == EXPECTED_SCHEMA_VERSION
+        assert int(meta["projection_version"]) == EXPECTED_PROJECTION_VERSION
+        schema = list(conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name"))
+        run_migrations(conn)
+        assert list(conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")) == schema
 
 
-class TestVersions:
-    def test_schema_version_set_to_expected(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "v.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            version = int(
-                conn.execute(
-                    "SELECT value FROM meta WHERE key = 'schema_version'"
-                ).fetchone()[0]
-            )
-        assert version == EXPECTED_SCHEMA_VERSION
-
-    def test_projection_version_set_to_expected(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "v.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            version = int(
-                conn.execute(
-                    "SELECT value FROM meta WHERE key = 'projection_version'"
-                ).fetchone()[0]
-            )
-        assert version == EXPECTED_PROJECTION_VERSION
+@pytest.mark.parametrize("table, required", [
+    ("events", {
+        "id", "project_id", "session_id", "created_at", "event_type", "payload", "content_hash",
+        "weight", "mention_count", "superseded_by", "archived", "evidence_id",
+        "superseded_at", "archived_at", "captured_at_sha", "supersede_reason",
+    }),
+    ("raw_evidence", {
+        "id", "project_id", "session_id", "source_type", "source_path", "captured_at",
+        "content_sha256", "content_encoding", "content_blob", "original_size_bytes",
+        "stored_size_bytes", "metadata",
+    }),
+    ("extraction_jobs", {
+        "id", "project_id", "session_id", "evidence_id", "trace_id", "job_category", "stage",
+        "state", "failure_class", "last_error", "claimed_by", "claimed_at", "attempts",
+        "max_attempts", "soft_timeout_ms", "hard_timeout_ms", "created_at", "updated_at",
+    }),
+    ("state_projections", {
+        "project_id", "built_at", "event_id_high_water", "hard_constraints", "ranked_decisions",
+        "component_map", "graveyard", "active_threads", "summary",
+    }),
+    ("claim_reports", {"origin_id", "source_evidence_id", "method_id"}),
+    ("swarm_observations", {"origin_id", "source_evidence_id", "method_id"}),
+])
+def test_schema_columns(conn, table, required):
+    assert required <= {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
 class TestAtomicity:
@@ -291,27 +185,6 @@ class TestAtomicity:
         assert conn.execute("SELECT x FROM probe").fetchone()[0] == 1
 
 
-class TestIdempotency:
-    def test_run_twice_does_not_raise(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "idem.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            run_migrations(conn)  # must not raise
-
-    def test_tables_still_present_after_second_run(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "idem2.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            run_migrations(conn)
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-        assert {"events", "state_projections", "extraction_failures"}.issubset(tables)
-
-
 class TestMigration021BeliefHistory:
     """T-102 (#12): supersession/archival transitions + commit anchor.
 
@@ -322,15 +195,6 @@ class TestMigration021BeliefHistory:
     inferred timestamp on a pre-021 row would make future replay confidently
     wrong rather than honestly bounded (NULL).
     """
-
-    _NEW_COLUMNS = {"superseded_at", "archived_at", "captured_at_sha", "supersede_reason"}
-
-    def test_new_columns_present_on_fresh_store(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "fresh.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
-        assert self._NEW_COLUMNS.issubset(cols)
 
     def test_new_columns_default_to_null(self, tmp_path: Path) -> None:
         db_path = tmp_path / "defaults.db"
@@ -349,29 +213,6 @@ class TestMigration021BeliefHistory:
                 (event_id,),
             ).fetchone()
         assert tuple(row) == (None, None, None, None)
-
-    def test_superseded_at_index_exists(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "idx.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            indexes = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index'"
-                ).fetchall()
-            }
-        assert "idx_events_superseded_at" in indexes
-
-    def test_reaches_the_latest_schema_version(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "ver.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            version = int(
-                conn.execute(
-                    "SELECT value FROM meta WHERE key = 'schema_version'"
-                ).fetchone()[0]
-            )
-        assert version == EXPECTED_SCHEMA_VERSION
 
     def test_upgrading_a_real_v20_store_preserves_existing_rows(
         self, tmp_path: Path
@@ -470,21 +311,6 @@ class TestMigration021BeliefHistory:
         )
         conn.close()
 
-    def test_rerunning_migrations_after_v21_does_not_duplicate_columns(
-        self, tmp_path: Path
-    ) -> None:
-        """Regression guard: the fast path (current >= EXPECTED_SCHEMA_VERSION)
-        must actually prevent 021 from being re-applied, or a second run would
-        raise 'duplicate column name' on the ALTER TABLE ADD COLUMN lines."""
-        db_path = tmp_path / "rerun.db"
-        with get_connection(db_path) as conn:
-            run_migrations(conn)
-            run_migrations(conn)  # must not raise
-            cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
-        # Exactly one of each new column, not two.
-        for c in self._NEW_COLUMNS:
-            assert cols.count(c) == 1
-
 
 class TestMigration022TelemetryRoundTrips:
     """022 adds the round-trip counters to api_telemetry and labels every row that
@@ -543,6 +369,8 @@ class TestMigration022TelemetryRoundTrips:
         ).fetchone()
         conn.close()
         assert tuple(row) == (600, 300, 90000, 30, 0, 0, 0, 0, "per_line_legacy")
+
+
 def test_migrations_reject_newer_schema_before_bootstrap() -> None:
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")

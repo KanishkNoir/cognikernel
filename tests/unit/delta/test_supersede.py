@@ -23,7 +23,7 @@ from cognikernel.delta.supersede import (
     subject_supersedes,
     supersedes,
 )
-from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION, embed_text, is_available
+from cognikernel.embedding.model import EMBEDDING_MODEL_VERSION, embed_text
 from cognikernel.embedding.store import upsert_embedding
 from cognikernel.storage.events import Event
 
@@ -228,7 +228,7 @@ class TestFindSuperseded:
         )
         assert find_superseded(conn, new, use_embeddings=False) == []
 
-    @pytest.mark.skipif(not is_available(), reason="embedding model not installed")
+    @pytest.mark.usefixtures("embedding_model")
     def test_semantic_supersedes_paraphrase(self, conn: sqlite3.Connection) -> None:
         bcrypt_desc = "We will use bcrypt for password hashing."
         argon_desc = "Hash user passwords with argon2id going forward."
@@ -957,27 +957,13 @@ class TestDetectSupersession:
 # ── apply_supersession ────────────────────────────────────────────────────────
 
 class TestApplySupersession:
-    def test_marks_events_superseded(self, conn: sqlite3.Connection) -> None:
-        old_id = seed_event(conn, content_hash="old1")
-        new_id = seed_event(conn, content_hash="new1")
-        apply_supersession(conn, new_id, [old_id])
-        conn.commit()
-        row = conn.execute("SELECT superseded_by FROM events WHERE id = ?", (old_id,)).fetchone()
-        assert row["superseded_by"] == new_id
-
-    def test_returns_count(self, conn: sqlite3.Connection) -> None:
-        ids = [seed_event(conn, content_hash=f"old{i}") for i in range(3)]
-        new_id = seed_event(conn, content_hash="new1")
-        count = apply_supersession(conn, new_id, ids)
-        assert count == 3
-
     def test_empty_list_returns_zero(self, conn: sqlite3.Connection) -> None:
         assert apply_supersession(conn, 99, []) == 0
 
-    def test_multiple_events_all_marked(self, conn: sqlite3.Connection) -> None:
+    def test_multiple_events_all_marked_and_counted(self, conn: sqlite3.Connection) -> None:
         ids = [seed_event(conn, content_hash=f"h{i}") for i in range(4)]
         new_id = seed_event(conn, content_hash="new1")
-        apply_supersession(conn, new_id, ids)
+        assert apply_supersession(conn, new_id, ids) == len(ids)
         conn.commit()
         for old_id in ids:
             row = conn.execute("SELECT superseded_by FROM events WHERE id = ?", (old_id,)).fetchone()
@@ -1037,8 +1023,9 @@ class TestApplySupersessionReason:
         conn.commit()
 
         row = conn.execute(
-            "SELECT supersede_reason FROM events WHERE id = ?", (old_id,)
+            "SELECT superseded_by, supersede_reason FROM events WHERE id = ?", (old_id,)
         ).fetchone()
+        assert row["superseded_by"] == new_id
         assert row["supersede_reason"] is None
 
     def test_unrecognized_reason_is_still_written_but_warns(

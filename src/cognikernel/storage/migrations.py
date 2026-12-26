@@ -133,10 +133,71 @@ def _run_schema_migrations(conn: sqlite3.Connection) -> None:
     if fk_was_on:
         conn.execute("PRAGMA foreign_keys = OFF")
     try:
+        if 23 <= current < 28:
+            current = _reconcile_swarm_prototype(conn)
         _apply_pending(conn, current)
     finally:
         if fk_was_on:
             conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _reconcile_swarm_prototype(conn: sqlite3.Connection) -> int:
+    """Prototype 23-25 branched from 22 and reused release migration numbers.
+
+    Keep classification, table replacement, data copy and version change in
+    one transaction. A failed conversion must leave the prototype usable.
+    """
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version = read_schema_version(conn)
+        require_supported_schema(version)
+        if version is None:
+            raise RuntimeError("Missing schema version during upgrade")
+        if version >= 28:  # Another writer completed the upgrade.
+            return version
+        objects = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        if not objects.intersection({"claim_reports", "swarm_observations"}):
+            return version
+
+        # Only convert known prototypes. Never guess which parts of a mixed
+        # schema have already been applied or discard unfamiliar columns.
+        reports = ["event_id", "report_id", "origin_id", "kind", "outcome", "recorded_at"]
+        observations = []
+        if version >= 24:
+            reports.append("source_evidence_id")
+            observations = ["scope", "node", "origin_id", "source_evidence_id", "passed", "pythonpath_src"]
+        if version == 25:
+            reports.append("method_id")
+            observations.append("method_id")
+        if (version not in (23, 24, 25)
+                or objects.intersection({"idx_raw_evidence_occurrence", "evidence_merge_receipts",
+                                         "session_decay_receipts", "projection_events_insert"})
+                or [r[1] for r in conn.execute("PRAGMA table_info(claim_reports)")] != reports
+                or [r[1] for r in conn.execute("PRAGMA table_info(swarm_observations)")] != observations):
+            raise RuntimeError("Unrecognized swarm schema. Restore a pre-upgrade backup before retrying.")
+
+        conn.execute("ALTER TABLE claim_reports RENAME TO prototype_reports")
+        if observations:
+            conn.execute("ALTER TABLE swarm_observations RENAME TO prototype_observations")
+            conn.execute("DROP INDEX idx_report_source")
+            conn.execute("DROP INDEX idx_swarm_source")
+        for number in range(23, 29):
+            path, = _MIGRATIONS_DIR.glob(f"{number:03d}_*.sql")
+            _execute_migration_sql(conn, path.read_text(encoding="utf-8"))
+
+        # Columns come only from the fixed lists above. Unrecorded methods
+        # and source references stay NULL and cannot gain verification credit.
+        fields = ", ".join(reports)
+        conn.execute(f"INSERT INTO claim_reports ({fields}) SELECT {fields} FROM prototype_reports")
+        conn.execute("DROP TABLE prototype_reports")
+        if observations:
+            fields = ", ".join(observations)
+            conn.execute(f"INSERT INTO swarm_observations ({fields}) SELECT {fields} FROM prototype_observations")
+            conn.execute("DROP TABLE prototype_observations")
+        if conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise RuntimeError("Swarm upgrade failed foreign key validation")
+        conn.execute("UPDATE meta SET value = '28' WHERE key = 'schema_version'")
+        return 28
 
 
 def _apply_pending(conn: sqlite3.Connection, current: int) -> None:

@@ -29,10 +29,10 @@ def init_args(tmp_path: Path) -> argparse.Namespace:
     return argparse.Namespace(project_path=str(project_path))
 
 
-def test_init_writes_claude_settings_with_posttool_read_hook(
+def test_init_registers_claude_hooks(
     init_args: argparse.Namespace, monkeypatch, tmp_path: Path,
 ) -> None:
-    """The new PostToolUse:Read entry is registered alongside Write/Edit."""
+    """Check the default hook registrations from one fresh initialization."""
     monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "cognikernel_data"))
 
     _cmd_init(init_args)
@@ -48,6 +48,9 @@ def test_init_writes_claude_settings_with_posttool_read_hook(
         assert "-m cognikernel hook-posttool" in cmd
     stop = settings["hooks"]["Stop"][0]["hooks"][0]
     assert stop["timeout"] == 90
+    assert "UserPromptSubmit" in settings["hooks"]
+    assert any("hook-subagent-stop" in entry["hooks"][0]["command"]
+               for entry in settings["hooks"]["SubagentStop"])
 
 
 def test_init_pretool_matcher_routes_read_and_write_edit(
@@ -67,19 +70,6 @@ def test_init_pretool_matcher_routes_read_and_write_edit(
     for tool in ("Read", "Write", "Edit", "MultiEdit"):
         assert tool in matcher_blob, f"PreToolUse does not route {tool} → hook-pretool"
     assert all("-m cognikernel hook-pretool" in e["hooks"][0]["command"] for e in entries)
-
-
-def test_init_writes_per_project_config_with_advisory_policy(
-    init_args: argparse.Namespace, monkeypatch, tmp_path: Path,
-) -> None:
-    monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "cognikernel_data"))
-
-    _cmd_init(init_args)
-
-    cfg_path = Path(init_args.project_path) / ".cognikernel" / "config.toml"
-    assert cfg_path.exists()
-    content = cfg_path.read_text(encoding="utf-8")
-    assert 'hook_policy = "advisory"' in content
 
 
 def test_init_leaves_strict_first_read_denial_opt_in(
@@ -114,8 +104,12 @@ def test_config_load_picks_up_init_artifacts(
 
     _cmd_init(init_args)
 
-    cfg = Config.load(project_path=Path(init_args.project_path))
+    project = Path(init_args.project_path)
+    config_text = (project / ".cognikernel" / "config.toml").read_text(encoding="utf-8")
+    assert "query_time_injection = true" in config_text
+    cfg = Config.load(project_path=project)
     assert cfg.hook_policy == "advisory"
+    assert cfg.query_time_injection is True
 
 
 def test_init_preserves_existing_settings_keys(
@@ -158,12 +152,15 @@ def test_init_merges_existing_mcp_and_uses_the_current_interpreter(init_args, mo
     assert mcp["mcpServers"]["other"] == other
     assert mcp["mcpServers"]["cognikernel"] == {
         "type": "stdio", "command": interpreter, "args": ["-m", "cognikernel", "mcp-serve"],
+        "env": {"COGNIKERNEL_PROJECT_PATH": str(project)},
     }
     settings = json.loads((project / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert settings["enabledMcpjsonServers"] == ["cognikernel"]
     assert settings.get("enableAllProjectMcpServers") is not True
     command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
-    assert shlex.split(command) == [interpreter, "-m", "cognikernel", "hook-stop"]
+    assert shlex.split(command) == [
+        interpreter, "-m", "cognikernel", "hook-stop", "--project-root", project.as_posix(),
+    ]
 
 
 def test_registered_claude_server_processes_queued_capture(tmp_path):
@@ -288,7 +285,8 @@ def test_init_preserves_user_hooks_and_rewrites_ck_hooks(
     stop_cmds = [h["command"] for g in hooks["Stop"] for h in g["hooks"]]
     assert "notify-send done" in stop_cmds                      # user hook survives
     assert "python -m cognikernel hook-stop --old-flag" not in stop_cmds  # stale CK replaced
-    assert any(c.endswith("-m cognikernel hook-stop") for c in stop_cmds)  # current CK present
+    assert any(shlex.split(c)[1:] == ["-m", "cognikernel", "hook-stop", "--project-root", Path(init_args.project_path).as_posix()]
+               for c in stop_cmds)  # current CK present
     assert hooks["Notification"] == [user_notification]          # unmanaged event untouched
 
     # Re-init is stable: no duplicate CK groups accumulate.
@@ -331,7 +329,8 @@ def test_init_replaces_legacy_form_ck_hooks_without_duplicating(
     assert not any("memlora" in c for c in stop_cmds)
     assert not any("_hook.py" in c for c in pre_cmds)
     # Exactly one current CK group per event — no accumulation.
-    assert len(hooks["Stop"]) == 1 and stop_cmds[0].endswith("-m cognikernel hook-stop")
+    assert len(hooks["Stop"]) == 1
+    assert shlex.split(stop_cmds[0])[1:] == ["-m", "cognikernel", "hook-stop", "--project-root", Path(init_args.project_path).as_posix()]
     assert len(hooks["PreToolUse"]) == 1 and pre_cmds[0].endswith("-m cognikernel hook-pretool")
 
 
@@ -411,31 +410,14 @@ def test_init_writes_codex_skills(
 def test_init_claude_md_is_minimal_trust_fallback(
     init_args: argparse.Namespace, monkeypatch, tmp_path: Path,
 ) -> None:
-    """CLAUDE.md is the minimal block-ABSENT fallback: trust the canonical block,
-    recover via get_session_state, silent persistence. The full directive contract
-    (skeleton re-read gate, recall/find_related) lives in the SessionStart block
-    header, NOT here — research/claude_md_design.md."""
+    """The minimal fallback tells agents how to handle missing or incomplete memory."""
     monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "cognikernel_data"))
 
     _cmd_init(init_args)
 
     text = (Path(init_args.project_path) / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "canonical" in text.lower()
-    assert "supersede" in text.lower()
+    assert "verify recent decisions if it reports an incomplete handoff" in " ".join(text.lower().split())
     assert "get_session_state" in text          # block-absent recovery
-
-
-def test_init_claude_md_has_no_meta_narration_or_catalog(
-    init_args: argparse.Namespace, monkeypatch, tmp_path: Path,
-) -> None:
-    """Anti-narration + de-bloat: the silent-persistence rule is present (fixes the
-    'lock this into CogniKernel?' behavior) and the mechanism/tool-catalog is NOT
-    duplicated here (it's injected every session — keep it small)."""
-    monkeypatch.setenv("COGNIKERNEL_DIR", str(tmp_path / "cognikernel_data"))
-
-    _cmd_init(init_args)
-
-    text = (Path(init_args.project_path) / "CLAUDE.md").read_text(encoding="utf-8")
     assert "never ask to save" in text                 # anti-narration rule
     assert "PageRank" not in text                       # no mechanism explanation
     assert "cognikernel://project/" not in text         # no resource catalog

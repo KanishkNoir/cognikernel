@@ -1,6 +1,6 @@
 """Pull Codex CLI session memory into the shared store (Sprint L / L2).
 
-Codex has no Stop-hook equivalent, but it records every session as a rollout JSONL
+Codex records local sessions as rollout JSONL
 under ``~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`` whose ``session_meta`` header
 carries the working directory. This module scans those rollouts, keeps the ones
 whose ``cwd`` maps to a given project, and feeds each through the *same*
@@ -16,16 +16,18 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
 from cognikernel.config import Config
 from cognikernel.extraction.jsonl_converter import iter_jsonl_objects
+from cognikernel.integration.capture_scope import (
+    MAX_TRANSCRIPT_BYTES, codex_cwd_matches_project, reject_capture, valid_actor_id,
+)
 from cognikernel.storage.connection import (
-    ProjectResolution,
     project_paths_equivalent,
     project_scope_paths,
     resolve_project,
@@ -71,6 +73,83 @@ def _read_session_meta(stream: TextIO) -> dict[str, Any] | None:
     return None
 
 
+def _actors(meta: dict[str, Any], config: Config) -> tuple[str, str | None] | None:
+    """A delegated thread must never fall back to main-session authority."""
+    source = meta.get("source")
+    thread = meta.get("thread_source")
+    if thread in ("guardian_review", "review") or source in ("guardian_review", "review"):
+        reject_capture("codex", "internal_review")
+        return None
+    if ((source is not None and not isinstance(source, (str, dict)))
+            or (isinstance(source, str) and not valid_actor_id(source))
+            or (thread is not None and not valid_actor_id(thread))):
+        reject_capture("codex", "invalid_source")
+        return None
+
+    worker = meta.get("id")
+    if not valid_actor_id(worker):
+        reject_capture("codex", "missing_or_invalid_actor")
+        return None
+    # Ordinary CLI rollouts may lack source altogether. A subagent hint
+    # alone is insufficient to prove the parent, even with a session_id.
+    if not isinstance(source, dict):
+        if (thread == "subagent" or source == "subagent"
+                or any(meta.get(k) is not None for k in (
+                    "parent_thread_id", "agent_role", "agent_nickname", "agent_id", "subagent",
+                )) or meta.get("agent_path") not in (None, "/root")):
+            reject_capture("codex", "missing_spawn")
+            return None
+        return worker, None
+
+    child = source.get("subagent")
+    spawn = child.get("thread_spawn") if isinstance(child, dict) else None
+    if not isinstance(spawn, dict) or set(source) != {"subagent"} or set(child) != {"thread_spawn"}:
+        reject_capture("codex", "invalid_spawn")
+        return None
+    if not config.capture_subagents:
+        reject_capture("codex", "subagents_disabled")
+        return None
+    parent = spawn.get("parent_thread_id")
+    if (not valid_actor_id(parent) or parent == worker
+            or meta.get("parent_thread_id", parent) != parent):
+        reject_capture("codex", "missing_or_invalid_parent")
+        return None
+    git = meta.get("git")
+    if git is not None:
+        if not isinstance(git, dict):
+            reject_capture("codex", "invalid_revision")
+            return None
+        commit = git.get("commit_hash")
+        if commit is not None and (not isinstance(commit, str) or not re.fullmatch("[a-fA-F0-9]{1,64}", commit)):
+            reject_capture("codex", "invalid_revision")
+            return None
+    return worker, parent
+
+
+def _single_scope(text: str, header: dict[str, Any], cwd: str) -> bool:
+    """Reject stitched rollouts, changed headers and turns from another checkout."""
+    seen = False
+    for entry in iter_jsonl_objects(text.splitlines()):
+        payload = entry.get("payload")
+        if entry.get("type") == "session_meta":
+            if seen or payload != header:
+                return False
+            seen = True
+        elif entry.get("type") == "turn_context":
+            if not isinstance(payload, dict):
+                return False
+            turn_cwd = payload.get("cwd", cwd)
+            if not _valid_cwd(turn_cwd) or not project_paths_equivalent(turn_cwd, cwd):
+                return False
+    return seen
+
+
+def _valid_cwd(value: object) -> bool:
+    if not isinstance(value, str) or not value.isprintable() or value.strip() != value:
+        return False
+    return value.startswith("/") or PureWindowsPath(value).is_absolute()
+
+
 def sync_codex_rollouts(
     project_path: str | Path,
     config: Config | None = None,
@@ -93,11 +172,15 @@ def sync_codex_rollouts(
         root = codex_sessions_root(config)
         if not root.is_dir():
             return stats
+        sessions = root.resolve(strict=True)
+        if sessions != root.parent.resolve(strict=True) / "sessions":
+            reject_capture("codex", "invalid_sessions_root")
+            return stats
 
         window_days = scan_window_days if scan_window_days is not None else config.codex_scan_window_days
         cutoff = time.time() - window_days * 86400 if window_days and window_days > 0 else 0.0
         target = resolve_project(project_path, config)
-        matches_by_cwd: dict[str, bool] = {}
+        matches_by_cwd: dict[tuple[str, bool], bool] = {}
 
         # Imported lazily: session_capture lives in the integration layer alongside
         # us, but keeping the import local avoids a heavy import at module load.
@@ -105,39 +188,68 @@ def sync_codex_rollouts(
 
         for rollout in sorted(root.rglob("rollout-*.jsonl")):
             try:
-                if cutoff and rollout.stat().st_mtime < cutoff:
+                path = rollout.resolve(strict=True)
+                if not path.is_relative_to(sessions) or not path.is_file():
+                    reject_capture("codex", "invalid_rollout_path")
+                    continue
+                if cutoff and path.stat().st_mtime < cutoff:
                     continue
                 stats["scanned"] += 1
                 # Header check on a bounded prefix; the full (possibly large)
                 # rollout is read only once the cwd actually matches.
-                with open(rollout, encoding="utf-8", errors="replace") as f:
+                with path.open(encoding="utf-8-sig") as f:
                     meta = _read_session_meta(f)
-                if not meta:
+                    if not meta:
+                        reject_capture("codex", "missing_header")
+                        continue
+                    cwd = meta.get("cwd")
+                    if not _valid_cwd(cwd):
+                        reject_capture("codex", "invalid_cwd")
+                        continue
+                    actors = _actors(meta, config)
+                    if actors is None:
+                        continue
+                    session_id, parent = actors
+                    key = (cwd, parent is not None)
+                    if key not in matches_by_cwd:
+                        matches_by_cwd[key] = codex_cwd_matches_project(
+                            cwd, project_path, config, target, child=parent is not None,
+                        )
+                    if not matches_by_cwd[key]:
+                        continue
+                    # Reuse the open descriptor so replacing a path cannot
+                    # transfer a matching header to an unrelated transcript.
+                    if os.fstat(f.fileno()).st_size > MAX_TRANSCRIPT_BYTES:
+                        reject_capture("codex", "transcript_too_large")
+                        continue
+                    f.seek(0)
+                    text = f.read(MAX_TRANSCRIPT_BYTES + 1)
+                    if f.tell() > MAX_TRANSCRIPT_BYTES:
+                        reject_capture("codex", "transcript_too_large")
+                        continue
+                if not _single_scope(text, meta, cwd):
+                    reject_capture("codex", "mixed_scope")
                     continue
-                cwd = meta.get("cwd")
-                if not isinstance(cwd, str) or not (cwd.startswith("/") or PureWindowsPath(cwd).is_absolute()):
-                    continue
-                if cwd not in matches_by_cwd:
-                    matches_by_cwd[cwd] = _cwd_matches_project(cwd, project_path, config, target)
-                if not matches_by_cwd[cwd]:
-                    continue
+                git = meta.get("git")
+                commit = git.get("commit_hash") if isinstance(git, dict) else None
                 stats["matched"] += 1
-                text = rollout.read_text(encoding="utf-8", errors="replace")
-                session_id = str(meta.get("id") or rollout.stem)
                 result = session_capture(
                     target.project_path,
                     session_id=session_id,
                     raw_jsonl=text,
                     config=config,
                     evidence_source_type="codex_rollout",
-                    evidence_source_path=str(rollout),
+                    evidence_source_path=str(path),
                     resolved_project=target,
+                    swarm_parent=parent,
+                    swarm_cwd=cwd if parent else None,
+                    head_sha=commit if isinstance(commit, str) and re.fullmatch("[a-fA-F0-9]{1,64}", commit) else None,
                 )
                 if result.get("job_id") is not None:
                     stats["captured"] += 1
                     stats["jobs"] += 1
-            except Exception as exc:  # one bad rollout must not abort the scan
-                _log.warning("codex_sync.rollout_failed", extra={"file": str(rollout), "error": repr(exc)})
+            except Exception:  # one bad rollout must not abort the scan
+                reject_capture("codex", "rollout_failed")
                 continue
 
         if spawn_worker and stats["jobs"] > 0:
@@ -145,8 +257,8 @@ def sync_codex_rollouts(
 
         _log.info("codex_sync.done", extra=stats)
         return stats
-    except Exception as exc:
-        _log.warning("codex_sync.failed", extra={"error": repr(exc)})
+    except Exception:
+        reject_capture("codex", "scan_failed")
         return stats
 
 
@@ -162,46 +274,5 @@ def _spawn_worker(project_path: str | Path) -> None:
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
         )
-    except Exception as exc:
-        _log.warning("codex_sync.spawn_failed", extra={"error": repr(exc)})
-
-
-def _cwd_matches_project(
-    cwd: str,
-    project_path: str | Path,
-    config: Config,
-    target: ProjectResolution,
-) -> bool:
-    if project_paths_equivalent(cwd, project_path):
-        return True
-
-    paths = project_scope_paths(cwd)
-    if not config.project_identity and not any(
-        project_paths_equivalent(path, target.project_path) for path in paths
-    ):
-        return False
-
-    # Use the target's store directory as the default lookup. A candidate
-    # checkout can provide its own settings up to its nearest store or Git root.
-    lookup_config = replace(config, project_identity=None) if config.project_identity else config
-    candidate = resolve_project(cwd, lookup_config, read_only=True)
-    registered = (lookup_config.projects_dir / f"{candidate.project_id}.db").is_file()
-    for owner in paths:
-        owner_path = Path(owner)
-        if owner_path.is_absolute() and (owner_path / ".cognikernel" / "config.toml").is_file():
-            cwd_config = Config.load(project_path=owner_path)
-            return (
-                project_paths_equivalent(cwd_config.projects_dir, config.projects_dir)
-                and resolve_project(cwd, cwd_config, read_only=True).project_id == target.project_id
-            )
-        if registered and owner == candidate.project_path:
-            break
-
-    if config.project_identity:
-        # A global explicit identity applies even when the checkout has no config.
-        global_config = Config.load()
-        return (
-            project_paths_equivalent(global_config.projects_dir, config.projects_dir)
-            and global_config.project_identity == config.project_identity
-        )
-    return candidate.project_id == target.project_id
+    except Exception:
+        _log.warning("codex_sync.spawn_failed")

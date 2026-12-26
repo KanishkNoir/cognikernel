@@ -50,12 +50,6 @@ class TestApplyDecayPass:
         result = apply_decay_pass(conn, "proj1", "sess_new")
         assert result == 0
 
-    def test_applies_decay_to_older_sessions(self, conn: sqlite3.Connection) -> None:
-        make_event(conn, "h1", weight=1.0, session_id="sess_old")
-        apply_decay_pass(conn, "proj1", "sess_new")
-        row = conn.execute("SELECT weight FROM events WHERE content_hash = 'h1'").fetchone()
-        assert row["weight"] == pytest.approx(1.0 * DECAY_FACTOR)
-
     def test_does_not_decay_current_session(self, conn: sqlite3.Connection) -> None:
         make_event(conn, "h1", weight=1.0, session_id="sess_new")
         apply_decay_pass(conn, "proj1", "sess_new")
@@ -67,12 +61,6 @@ class TestApplyDecayPass:
         apply_decay_pass(conn, "proj1", "sess_new")
         row = conn.execute("SELECT archived FROM events WHERE content_hash = 'h1'").fetchone()
         assert row["archived"] == 1
-
-    def test_does_not_archive_above_threshold(self, conn: sqlite3.Connection) -> None:
-        make_event(conn, "h1", weight=1.0, session_id="sess_old")
-        apply_decay_pass(conn, "proj1", "sess_new")
-        row = conn.execute("SELECT archived FROM events WHERE content_hash = 'h1'").fetchone()
-        assert row["archived"] == 0
 
     def test_returns_archived_count(self, conn: sqlite3.Connection) -> None:
         make_event(conn, "h1", weight=0.03, session_id="sess_old")
@@ -97,23 +85,15 @@ class TestApplyDecayPass:
         row = conn.execute("SELECT archived FROM events WHERE content_hash = 'h1'").fetchone()
         assert row["archived"] == 0
 
-    def test_idempotency_same_session_no_double_decay(self, conn: sqlite3.Connection) -> None:
+    def test_decay_applies_once_per_session(self, conn: sqlite3.Connection) -> None:
         make_event(conn, "h1", weight=1.0, session_id="sess_old")
         apply_decay_pass(conn, "proj1", "sess_new")
-        weight_after_first = conn.execute(
-            "SELECT weight FROM events WHERE content_hash = 'h1'"
-        ).fetchone()["weight"]
-        apply_decay_pass(conn, "proj1", "sess_new")  # same session — should no-op
-        weight_after_second = conn.execute(
-            "SELECT weight FROM events WHERE content_hash = 'h1'"
-        ).fetchone()["weight"]
-        assert weight_after_first == pytest.approx(weight_after_second)
-
-    def test_idempotency_returns_zero_on_repeat(self, conn: sqlite3.Connection) -> None:
-        make_event(conn, "h1", weight=1.0, session_id="sess_old")
-        apply_decay_pass(conn, "proj1", "sess_new")
-        result = apply_decay_pass(conn, "proj1", "sess_new")
-        assert result == 0
+        query = "SELECT weight, archived FROM events WHERE content_hash = 'h1'"
+        first = conn.execute(query).fetchone()
+        assert first["weight"] == pytest.approx(DECAY_FACTOR)
+        assert first["archived"] == 0
+        assert apply_decay_pass(conn, "proj1", "sess_new") == 0
+        assert conn.execute(query).fetchone() == first
 
     def test_different_session_applies_fresh_decay(self, conn: sqlite3.Connection) -> None:
         make_event(conn, "h1", weight=1.0, session_id="sess_old")

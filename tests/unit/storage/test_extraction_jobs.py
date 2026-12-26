@@ -119,7 +119,7 @@ def test_reclaim_stale_jobs_returns_old_claim_to_queue(conn: sqlite3.Connection)
     assert job.claimed_by is None
 
 
-def test_replay_dead_letter_resets_job_to_queued(conn: sqlite3.Connection) -> None:
+def test_replay_resets_dead_letter_to_queued_and_allows_completion(conn: sqlite3.Connection) -> None:
     job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
     fail_job(conn, job_id, "POISON_INPUT", "bad transcript")
 
@@ -132,11 +132,15 @@ def test_replay_dead_letter_resets_job_to_queued(conn: sqlite3.Connection) -> No
     assert job.last_error is None
     assert job.attempts == 0
 
+    ack_stage(conn, job_id, "COMPLETED")
+    assert get_job(conn, job_id).state == "completed"
+
 
 def test_list_jobs_filters_by_state(conn: sqlite3.Connection) -> None:
     job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
     fail_job(conn, job_id, "POISON_INPUT", "bad transcript")
 
+    enqueue_extraction(conn, "proj1", "sess2", _evidence_id(conn), "extract.transcript")
     jobs = list_jobs(conn, "proj1", state="dead_lettered")
 
     assert [j.id for j in jobs] == [job_id]
@@ -153,56 +157,34 @@ def test_terminal_states_contains_expected_members() -> None:
     }
 
 
-def test_ack_stage_rejects_dead_lettered_job(conn: sqlite3.Connection) -> None:
+def test_dead_lettered_job_rejects_ack_and_failure(conn: sqlite3.Connection) -> None:
     job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
     fail_job(conn, job_id, "POISON_INPUT", "bad transcript")
+    original = get_job(conn, job_id)
+    assert original.state == "dead_lettered"
+    assert original.stage == "OBSERVED"
+    assert original.attempts == 1
+    assert original.failure_class == "POISON_INPUT"
 
     with pytest.raises(ValueError, match="terminal state"):
         ack_stage(conn, job_id, "COMPLETED")
+    assert get_job(conn, job_id) == original
+    with pytest.raises(ValueError, match="terminal state"):
+        fail_job(conn, job_id, "TRANSIENT", "second failure")
+    assert get_job(conn, job_id) == original
 
-    job = get_job(conn, job_id)
-    assert job.state == "dead_lettered"
-    assert job.stage == "OBSERVED"
 
-
-def test_ack_stage_rejects_completed_job(conn: sqlite3.Connection) -> None:
+def test_completed_job_rejects_ack_and_failure(conn: sqlite3.Connection) -> None:
     job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
     ack_stage(conn, job_id, "COMPLETED")
+    original = get_job(conn, job_id)
+    assert original.state == "completed"
+    assert original.failure_class is None
+    assert original.last_error is None
 
     with pytest.raises(ValueError, match="terminal state"):
         ack_stage(conn, job_id, "PARSED")
-
-
-def test_fail_job_rejects_completed_job(conn: sqlite3.Connection) -> None:
-    job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
-    ack_stage(conn, job_id, "COMPLETED")
-
+    assert get_job(conn, job_id) == original
     with pytest.raises(ValueError, match="terminal state"):
         fail_job(conn, job_id, "TRANSIENT", "should not apply")
-
-    job = get_job(conn, job_id)
-    assert job.state == "completed"
-    assert job.failure_class is None
-    assert job.last_error is None
-
-
-def test_fail_job_rejects_dead_lettered_job(conn: sqlite3.Connection) -> None:
-    job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
-    fail_job(conn, job_id, "POISON_INPUT", "bad transcript")
-
-    with pytest.raises(ValueError, match="terminal state"):
-        fail_job(conn, job_id, "TRANSIENT", "second failure")
-
-    job = get_job(conn, job_id)
-    assert job.attempts == 1
-    assert job.failure_class == "POISON_INPUT"
-
-
-def test_replay_is_the_only_escape_from_dead_lettered(conn: sqlite3.Connection) -> None:
-    job_id = enqueue_extraction(conn, "proj1", "sess1", _evidence_id(conn), "extract.transcript")
-    fail_job(conn, job_id, "POISON_INPUT", "bad transcript")
-
-    replay_dead_letter(conn, job_id)
-    ack_stage(conn, job_id, "COMPLETED")  # must not raise
-
-    assert get_job(conn, job_id).state == "completed"
+    assert get_job(conn, job_id) == original

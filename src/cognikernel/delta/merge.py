@@ -33,6 +33,7 @@ from cognikernel.delta.supersede import (
     supersedes,
 )
 from cognikernel.embedding.input import embedding_input
+from cognikernel.model import is_worker_proposal
 from cognikernel.quality.gate import admit, apply_verdict
 from cognikernel.storage.events import (
     MAX_EVENT_WEIGHT,
@@ -207,6 +208,10 @@ def execute_merge(
                 # The precision failure was about auto-supersession, not retrieval.
                 # _store_event_embedding is best-effort and never breaks the merge.
                 embedding = _store_event_embedding(conn, row_id, event, prepared_embeddings)
+                if is_worker_proposal(event.payload):
+                    # Review resolves sibling proposals. Arrival order cannot
+                    # retire a claim or propagate worker assertions by cascade.
+                    continue
                 # Gated supersession is the baseline (temporal + authority +
                 # provenance). `embed_events` (config.embedding_enabled) still
                 # controls whether the semantic axis fires for auto-supersession.
@@ -236,7 +241,9 @@ def execute_merge(
                 if event.event_type == "COMPONENT_STATUS":
                     stats["cascaded"] += cascade_component_status(conn, event)
 
-            if candidates:
+            # Delegated work is part of the parent session. Counting each
+            # worker as another session can archive the very policy it checks.
+            if candidates and not any(is_worker_proposal(e.payload) for e in candidates):
                 stats["archived"] += apply_decay_pass(conn, project_id, session_id)
             if merge_policy is not None:
                 conn.execute(
@@ -327,7 +334,7 @@ def _prepare_cross_encoder(
     # Treat this read as advisory. The writer claims the receipt, admits the
     # event, checks for echoes and rebuilds the shortlist before reusing scores.
     try:
-        if not supports_cross_encoder(event):
+        if is_worker_proposal(event.payload) or not supports_cross_encoder(event):
             return None
         verdict = admit(event, ground)
         if verdict.action == "reject" or _find_echo(conn, event) is not None:
@@ -455,6 +462,10 @@ def _find_echo(conn: sqlite3.Connection, event: Event) -> int | None:
     Ignore spacing while preserving word order, negation, values and punctuation.
     Token-set overlap can be perfect for a decision and its reversal.
     """
+    # Matching text alone cannot establish a shared swarm and revision.
+    # Restrict observations to exact content-hash deduplication in both passes.
+    if is_worker_proposal(event.payload):
+        return None
     words = event.payload.get("description", "").split()
     if not words:
         return None
@@ -471,8 +482,10 @@ def _find_echo(conn: sqlite3.Connection, event: Event) -> int | None:
         (event.project_id, event.event_type, event.content_hash),
     ).fetchall()
     for row in rows:
-        description = json.loads(row["payload"]).get("description", "")
-        if description.split() == words:
+        payload = json.loads(row["payload"])
+        if is_worker_proposal(payload):
+            continue
+        if payload.get("description", "").split() == words:
             return row["id"]
     return None
 
@@ -547,8 +560,10 @@ def _cross_type_dedup(
     ).fetchall()
 
     for row in rows:
-        import json as _json
-        peer_desc = _json.loads(row["payload"]).get("description", "")
+        payload = json.loads(row["payload"])
+        if is_worker_proposal(payload):
+            continue
+        peer_desc = payload.get("description", "")
         if not supersedes(new_desc, peer_desc):
             continue
 

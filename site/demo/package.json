@@ -1,0 +1,17 @@
+{
+  "name": "cognikernel-readme-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.tsx --disable-telemetry",
+    "render": "remotion render src/index.tsx CogniKernelDemo ../assets/cognikernel-demo.mp4 --codec=h264 --crf=20 --concurrency=4 --disable-telemetry",
+    "poster": "remotion still src/index.tsx CogniKernelDemo ../assets/cognikernel-demo-poster.png --frame=1088 --scale=0.6 --disable-telemetry",
+    "preview": "ffmpeg -hide_banner -loglevel error -y -i ../assets/cognikernel-demo.mp4 -filter_complex \"[0:v]trim=start=7.9:end=17.2,setpts=PTS-STARTPTS[a];[0:v]trim=start=33.2:end=40.5,setpts=PTS-STARTPTS[b];[0:v]trim=start=60.5:end=65.8,setpts=PTS-STARTPTS[c];[a][b][c]concat=n=3:v=1:a=0,fps=10,scale=960:-1:flags=lanczos\" -c:v libwebp_anim -quality 75 -loop 0 -an ../assets/cognikernel-demo-preview.webp"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.434",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "remotion": "4.0.434"
+  }
+}

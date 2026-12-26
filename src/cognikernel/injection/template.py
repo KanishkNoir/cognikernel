@@ -266,7 +266,7 @@ def _render_pending_confirmation(events: list[Event]) -> str:
         if not desc:
             continue
         sess_short = (e.session_id or "")[:12] or "?"
-        lines.append(f"- {desc} (assistant, session {sess_short})")
+        lines.append(f"- {desc}{e.verification.label()} (assistant, session {sess_short})")
     return "\n".join(lines)
 
 
@@ -301,7 +301,7 @@ def _render_hard_constraints(
         from cognikernel.injection.ckl import render_event_ckl
         lines = ["### Hard constraints — never violate"]
         for c in ordered:
-            lines.append(render_event_ckl(c, "CSTR", v2=ckl_v2))
+            lines.append(render_event_ckl(c, "CSTR", v2=ckl_v2) + c.verification.label())
         return "\n".join(lines)
     lines = ["### Hard constraints — never violate"]
     for c in ordered:
@@ -318,7 +318,8 @@ def _render_hard_constraints(
 def _consolidation_suffix(event: Event) -> str:
     """'(×N)' marker for a golden record consolidated from N same-key events."""
     n = event.payload.get("provenance_count", 0)
-    return f" (×{n})" if isinstance(n, int) and n > 1 else ""
+    count = f" (×{n})" if isinstance(n, int) and n > 1 else ""
+    return count + event.verification.label()
 
 
 def _lineage_lines(event: Event) -> list[str]:
@@ -347,7 +348,7 @@ def _render_graveyard(
         from cognikernel.injection.ckl import render_event_ckl
         lines = ["### Do not retry — confirmed failures"]
         for item in ordered:
-            lines.append(render_event_ckl(item, "DEAD", v2=ckl_v2))
+            lines.append(render_event_ckl(item, "DEAD", v2=ckl_v2) + item.verification.label())
         return "\n".join(lines)
     lines = ["### Do not retry — confirmed failures"]
     for item in ordered:
@@ -357,6 +358,7 @@ def _render_graveyard(
             lines.append(f"- {approach} -> {reason}")
         else:
             lines.append(f"- {approach}")
+        lines[-1] += item.verification.label()
     return "\n".join(lines)
 
 
@@ -385,7 +387,7 @@ def _render_decisions(
         lines = ["### Key decisions"]
         for d in decisions:
             prefix = "SOFT" if d.event_type == "CONSTRAINT_SOFT" else "DEC"
-            lines.append(render_event_ckl(d, prefix, v2=ckl_v2))
+            lines.append(render_event_ckl(d, prefix, v2=ckl_v2) + d.verification.label())
         return "\n".join(lines)
     lines = ["### Key decisions"]
     for i, d in enumerate(decisions, 1):

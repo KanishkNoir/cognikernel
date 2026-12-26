@@ -43,7 +43,7 @@ class TestCodexRolloutReliability:
         from cognikernel.integration.session import process_jobs
 
         codex_home = tmp_path / "codex"
-        cfg = dataclasses.replace(project.cfg, codex_home=codex_home)
+        cfg = dataclasses.replace(project.cfg, codex_sync_enabled=True, codex_home=codex_home)
         _write_rollout(
             codex_home, project.path, "sid-bad",
             ["We decided to use tool D1 for subsystem S1"],
@@ -60,7 +60,7 @@ class TestCodexRolloutReliability:
         from cognikernel.integration.session import process_jobs
 
         codex_home = tmp_path / "codex"
-        cfg = dataclasses.replace(project.cfg, codex_home=codex_home)
+        cfg = dataclasses.replace(project.cfg, codex_sync_enabled=True, codex_home=codex_home)
         _write_rollout(codex_home, project.path, "sid-1",
                        ["We decided to use tool D2 for subsystem S2"])
 

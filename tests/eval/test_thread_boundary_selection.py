@@ -77,16 +77,17 @@ def _load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _replay(rows: list[dict], sessions: list[str], k: int) -> dict:
-    """Replay sessions[:k] into a fresh store and report the resulting slate.
+def _replay(rows: list[dict], sessions: list[str]) -> list[dict]:
+    """Replay a project once, taking a snapshot before the next session starts.
 
     Takes `rows` rather than reading the fixture itself so a test can hand in
     its own object and check afterwards that replaying did not rewrite it.
     """
+    snapshots = []
     with tempfile.TemporaryDirectory() as td:
         with get_connection(Path(td) / "replay.db") as conn:
             run_migrations(conn)
-            for sid in sessions[:k]:
+            for sid in sessions:
                 events = [
                     Event(
                         project_id="p",
@@ -113,7 +114,13 @@ def _replay(rows: list[dict], sessions: list[str], k: int) -> dict:
                 ]
                 if events:
                     execute_merge(conn, sid, events)
-            live = projection_to_events(load_or_rebuild(conn, "p"))
+                live = projection_to_events(load_or_rebuild(conn, "p"))
+                snapshots.append(_snapshot(live))
+    return snapshots
+
+
+def _snapshot(live: list[Event]) -> dict:
+    """Copy only the graded values so later merges cannot change earlier results."""
     winner = select_active_thread(live)
     threads = [e for e in live if e.event_type == "THREAD_OPEN"]
     return {
@@ -130,17 +137,13 @@ def _replay(rows: list[dict], sessions: list[str], k: int) -> dict:
 
 @lru_cache(maxsize=1)
 def _slates() -> dict[tuple[str, int], dict]:
-    """Replay every boundary once; keyed by (project, probe_at_session).
-
-    Cached because the same 14 replays back every test below and each one runs
-    migrations plus a merge per session.
-    """
+    """Cache the 14 boundaries from four project replays by (project, probe_at_session)."""
     fixture = _load(_EVENTS)
     out: dict[tuple[str, int], dict] = {}
     for project, data in fixture.items():
-        sessions, rows = data["sessions"], data["events"]
-        for k in range(1, len(sessions)):
-            out[(project, k + 1)] = _replay(rows, sessions, k)
+        snapshots = _replay(data["events"], data["sessions"][:-1])
+        for probe, snapshot in enumerate(snapshots, start=2):
+            out[(project, probe)] = snapshot
     return out
 
 
@@ -255,10 +258,10 @@ class TestThreadBoundarySlate:
         data = fixture["Relay"]
         pristine = copy.deepcopy(data["events"])
 
-        first = _replay(data["events"], data["sessions"], 1)
+        first = _replay(data["events"], data["sessions"][:1])
         assert data["events"] == pristine, "replay rewrote its own input"
 
-        second = _replay(data["events"], data["sessions"], 1)
+        second = _replay(data["events"], data["sessions"][:1])
         assert first == second, "replaying the same boundary twice diverged"
 
     def test_fixture_is_the_full_133_event_set(self) -> None:

@@ -21,6 +21,9 @@ import cognikernel.integration.cli as cli
         ("hook-pretool", "pretool_main"),
         ("hook-posttool", "posttool_main"),
         ("hook-posttool-read", "posttool_read_main"),
+        ("hook-user-prompt", "user_prompt_submit_main"),
+        ("hook-subagent-stop", "subagent_stop_main"),
+        ("hook-posttool-grep", "posttool_grep_main"),
     ],
 )
 def test_main_dispatches_each_hook(monkeypatch, subcommand: str, fn: str) -> None:
@@ -33,10 +36,11 @@ def test_main_dispatches_each_hook(monkeypatch, subcommand: str, fn: str) -> Non
     assert called == [fn]
 
 
-def test_hook_entrypoints_cover_all_five() -> None:
+def test_hook_entrypoints_have_callables() -> None:
     import cognikernel.integration.hooks as hooks
+    assert len(cli._HOOK_ENTRYPOINTS) == 8
     for fn in cli._HOOK_ENTRYPOINTS.values():
-        assert callable(getattr(hooks, fn))
+        assert callable(getattr(hooks, fn)), fn
 
 
 def test_hook_path_does_not_import_session_stack() -> None:
@@ -392,90 +396,43 @@ class TestCaptureHeadSha:
         assert warnings == []
 
 
-class TestStopMainPassesHeadSha:
-    def test_stop_main_includes_head_sha_flag_when_available(
-        self, monkeypatch, tmp_path
-    ) -> None:
-        """stop_main must thread a resolved sha into the capture subprocess
-        command as --head-sha, and must NOT pass the flag at all when no sha
-        is available (an empty --head-sha "" would be a worse signal than
-        omitting the flag — argparse's own default=None already means 'no
-        sha' cleanly)."""
-        import cognikernel.integration.hooks as hooks_mod
+@pytest.mark.parametrize("sha", ["deadbeef" * 5, ""])
+def test_stop_queues_validated_snapshot_with_optional_head_sha(monkeypatch, tmp_path, sha):
+    from cognikernel.integration import hooks
 
-        jsonl_dir = tmp_path / ".claude" / "projects" / "proj"
-        jsonl_dir.mkdir(parents=True)
-        session_id = "sess-headsha"
-        (jsonl_dir / f"{session_id}.jsonl").write_text("{}\n", encoding="utf-8")
-        monkeypatch.setattr(hooks_mod.Path, "home", lambda: tmp_path)
+    project = tmp_path / "proj"
+    project.mkdir()
+    transcript = tmp_path / "claude" / "projects" / "proj" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(project))
+    row = {"type": "user", "cwd": str(project), "sessionId": "session", "message": {"content": "original"}}
+    raw = json.dumps(row)
+    transcript.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(hooks, "_read_payload", lambda: {
+        "session_id": "session", "cwd": str(project), "transcript_path": str(transcript),
+    })
 
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
+    def change_file(project_dir):
+        transcript.write_text("replaced", encoding="utf-8")
+        return sha
 
-        monkeypatch.setattr(
-            hooks_mod, "_read_payload",
-            lambda: {"session_id": session_id, "cwd": str(project_dir)},
-        )
-        monkeypatch.setattr(hooks_mod, "_capture_head_sha", lambda project_dir: "deadbeef" * 5)
+    calls = []
 
-        captured_cmds: list[list[str]] = []
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        class _FakeCompleted:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            return _FakeCompleted()
-
-        monkeypatch.setattr(hooks_mod.subprocess, "run", _fake_run)
-
-        hooks_mod.stop_main()
-
-        capture_cmds = [c for c in captured_cmds if "capture" in c]
-        assert capture_cmds, f"no capture subprocess launched: {captured_cmds}"
-        assert "--head-sha" in capture_cmds[0]
-        idx = capture_cmds[0].index("--head-sha")
-        assert capture_cmds[0][idx + 1] == "deadbeef" * 5
-        assert not any("process-jobs" in c for c in captured_cmds)
-
-    def test_stop_main_omits_head_sha_flag_when_unavailable(
-        self, monkeypatch, tmp_path
-    ) -> None:
-        import cognikernel.integration.hooks as hooks_mod
-
-        jsonl_dir = tmp_path / ".claude" / "projects" / "proj"
-        jsonl_dir.mkdir(parents=True)
-        session_id = "sess-nosha"
-        (jsonl_dir / f"{session_id}.jsonl").write_text("{}\n", encoding="utf-8")
-        monkeypatch.setattr(hooks_mod.Path, "home", lambda: tmp_path)
-
-        project_dir = tmp_path / "proj"
-        project_dir.mkdir()
-
-        monkeypatch.setattr(
-            hooks_mod, "_read_payload",
-            lambda: {"session_id": session_id, "cwd": str(project_dir)},
-        )
-        monkeypatch.setattr(hooks_mod, "_capture_head_sha", lambda project_dir: "")
-
-        captured_cmds: list[list[str]] = []
-
-        class _FakeCompleted:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            captured_cmds.append(cmd)
-            return _FakeCompleted()
-
-        monkeypatch.setattr(hooks_mod.subprocess, "run", _fake_run)
-
-        hooks_mod.stop_main()
-
-        capture_cmds = [c for c in captured_cmds if "capture" in c]
-        assert capture_cmds, f"no capture subprocess launched: {captured_cmds}"
-        assert "--head-sha" not in capture_cmds[0]
-        assert not any("process-jobs" in c for c in captured_cmds)
+    monkeypatch.setattr(hooks, "_capture_head_sha", change_file)
+    monkeypatch.setattr(hooks.subprocess, "run", fake_run)
+    hooks.stop_main()
+    (cmd, options), = [(cmd, kw) for cmd, kw in calls if "capture" in cmd]
+    assert "--stdin" in cmd and "--no-spawn" in cmd
+    assert cmd[cmd.index("--session-id") + 1] == "session"
+    assert options["input"] == raw.encode("utf-8")
+    assert options["timeout"] == 15
+    if sha:
+        assert cmd[cmd.index("--head-sha") + 1] == sha
+    else:
+        assert "--head-sha" not in cmd
+    assert not any("process-jobs" in cmd for cmd, kw in calls)

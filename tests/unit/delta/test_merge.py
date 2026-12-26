@@ -51,6 +51,71 @@ def test_verbatim_echo_with_a_different_hash_keeps_the_original_claim(conn: sqli
     assert get_row(conn, "new-hash") is None
 
 
+def test_worker_test_keeps_its_own_receipt_without_replacing_matching_policy(conn, monkeypatch):
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+    description = "tests/test_cache.py::test_redis passes"
+    original = make_event(event_type="CONSTRAINT_SOFT", payload={"description": description})
+    insert_event(conn, original)
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", description)
+    check = make_event(
+        event_type="CONSTRAINT_SOFT", session_id="worker", evidence_id=evidence,
+        content_hash="scoped-test", decision_key="",
+        payload={"description": description, "provenance": "worker_test", "swarm_scope": "revision"},
+    )
+    policy = {"extractor": {"effective_mode": "legacy"}}
+    result = execute_merge(conn, "worker", [check], evidence_policy=policy)
+    assert result["inserted"] == 1 and result["superseded"] == 0
+    assert get_row(conn, original.content_hash)["mention_count"] == 1
+    assert not any(execute_merge(conn, "worker", [check]).values())
+    receipt, = conn.execute("SELECT policy FROM evidence_merge_receipts WHERE evidence_id=?", (evidence,)).fetchone()
+    assert json.loads(receipt)["extractor"] == policy["extractor"]
+
+
+def test_worker_fanout_preserves_siblings_and_cannot_age_a_human_correction(conn, monkeypatch):
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+    description = "Use PostgreSQL for the production session cache."
+    insert_event(conn, make_event(
+        session_id="maintainer", content_hash="human", weight=0.052,
+        payload={"description": description, "authority": "user_stated"},
+    ))
+    # Two proposals at the new revision and a late copy from the old one.
+    for i in range(16):
+        scope = "old" if i == 15 else "current"
+        choice = "Redis" if i == 1 else "PostgreSQL"
+        claim = make_event(
+            session_id=f"worker-{i}", content_hash=f"{scope}/{choice}",
+            payload={"description": description.replace("PostgreSQL", choice),
+                     "authority": "assistant_decided", "swarm_scope": scope},
+        )
+        result = execute_merge(conn, claim.session_id, [claim])
+        assert result["superseded"] == result["archived"] == 0
+    human = get_row(conn, "human")
+    assert (human["weight"], human["mention_count"], human["archived"]) == (0.052, 1, 0)
+    assert conn.execute("SELECT count(*) FROM session_decay_receipts").fetchone()[0] == 0
+    assert get_row(conn, "current/PostgreSQL")["mention_count"] == 14
+    assert get_row(conn, "current/Redis")["superseded_by"] is None
+    assert get_row(conn, "old/PostgreSQL")["mention_count"] == 1
+
+
+@pytest.mark.parametrize("worker_type", ["CONSTRAINT_HARD", "APPROACH_ABANDONED_DO_NOT_RETRY"])
+def test_worker_cannot_absorb_or_displace_later_human_policy(conn, monkeypatch, worker_type):
+    monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
+    description = "Never commit secrets to the repository."
+    worker = make_event(
+        session_id="worker", content_hash="proposal", event_type=worker_type,
+        payload={"description": description, "swarm_scope": "old", "authority": "assistant_decided"},
+    )
+    execute_merge(conn, "worker", [worker])
+    correction = make_event(
+        session_id="maintainer", content_hash="human", event_type="CONSTRAINT_HARD",
+        payload={"description": description, "authority": "user_stated"},
+    )
+    result = execute_merge(conn, "maintainer", [correction])
+    assert result["inserted"] == 1 and result["superseded"] == 0
+    assert get_row(conn, "human")["superseded_by"] is None
+    assert get_row(conn, "proposal")["superseded_by"] is None
+
+
 @pytest.mark.parametrize("scenario", ["cold", "cold_retry", "warm", "warm_miss", "existing_transaction"])
 def test_merge_reuses_the_embedding_or_retries_when_it_becomes_available(conn, monkeypatch, scenario):
     np = pytest.importorskip("numpy")
@@ -342,48 +407,35 @@ def test_query_backend_change_only_supersedes_the_query_decision(
 # ── merge_event ───────────────────────────────────────────────────────────────
 
 class TestMergeEvent:
-    def test_insert_returns_inserted_and_id(self, conn: sqlite3.Connection) -> None:
+    def test_insert_returns_id_and_commits_event(self, conn: sqlite3.Connection) -> None:
         outcome, row_id = merge_event(conn, make_event())
         assert outcome == "inserted"
         assert isinstance(row_id, int) and row_id > 0
-
-    def test_dedup_returns_updated_and_same_id(self, conn: sqlite3.Connection) -> None:
-        e = make_event()
-        outcome1, row_id1 = merge_event(conn, e)
-        outcome2, row_id2 = merge_event(conn, e)
-        assert outcome1 == "inserted"
-        assert outcome2 == "updated"
-        assert row_id1 == row_id2
-
-    def test_insert_persists_to_db(self, conn: sqlite3.Connection) -> None:
-        merge_event(conn, make_event())
+        conn.rollback()  # A pending insert would disappear.
         row = get_row(conn, "hash_a")
         assert row is not None
+        assert row["id"] == row_id
         assert row["event_type"] == "DECISION"
 
-    def test_dedup_cross_session_increments_mention_count(self, conn: sqlite3.Connection) -> None:
+    def test_dedup_cross_session_increments_mention_count_and_weight(self, conn: sqlite3.Connection) -> None:
         """F9: only cross-session restatements bump — a genuine recurrence signal."""
         merge_event(conn, make_event(session_id="sess1"))
         merge_event(conn, make_event(session_id="sess2"))
         row = get_row(conn, "hash_a")
         assert row["mention_count"] == 2
+        assert row["weight"] == pytest.approx(1.0 + WEIGHT_INCREMENT_ON_DEDUP)
 
     def test_dedup_same_session_does_not_bump(self, conn: sqlite3.Connection) -> None:
         """F9: in-session duplicates are overlap-window re-extractions under delta
         ingest (I2) — bumping them inflated boundary events over real decisions."""
         e = make_event(session_id="sess1", weight=1.0)
-        merge_event(conn, e)
-        merge_event(conn, e)
-        merge_event(conn, e)
+        outcome, row_id = merge_event(conn, e)
+        assert outcome == "inserted"
+        assert merge_event(conn, e) == ("updated", row_id)
+        assert merge_event(conn, e) == ("updated", row_id)
         row = get_row(conn, "hash_a")
         assert row["mention_count"] == 1          # no in-session inflation
         assert row["weight"] == pytest.approx(1.0)
-
-    def test_dedup_cross_session_increments_weight(self, conn: sqlite3.Connection) -> None:
-        merge_event(conn, make_event(session_id="sess1", weight=1.0))
-        merge_event(conn, make_event(session_id="sess2", weight=1.0))
-        row = get_row(conn, "hash_a")
-        assert row["weight"] == pytest.approx(1.0 + WEIGHT_INCREMENT_ON_DEDUP)
 
     def test_dedup_weight_capped_at_max(self, conn: sqlite3.Connection) -> None:
         merge_event(conn, make_event(session_id="s0", weight=MAX_EVENT_WEIGHT))
@@ -391,12 +443,6 @@ class TestMergeEvent:
             merge_event(conn, make_event(session_id=f"s{i+1}", weight=MAX_EVENT_WEIGHT))
         row = get_row(conn, "hash_a")
         assert row["weight"] <= MAX_EVENT_WEIGHT
-
-    def test_commits_after_insert(self, conn: sqlite3.Connection) -> None:
-        merge_event(conn, make_event())
-        # If no commit, a fresh connection would see nothing; here we use same conn
-        row = get_row(conn, "hash_a")
-        assert row is not None
 
     def test_dedup_resurrects_archived_event(self, conn: sqlite3.Connection) -> None:
         """A fresh mention of an archived event must clear archived (I7c).
@@ -429,7 +475,7 @@ class TestMergeEvent:
 # ── execute_merge — empty ─────────────────────────────────────────────────────
 
 class TestExecuteMergeEmpty:
-    def test_empty_candidates_returns_zero_stats(self, conn: sqlite3.Connection) -> None:
+    def test_empty_candidates_returns_zero_stats_without_writes(self, conn: sqlite3.Connection) -> None:
         stats = execute_merge(conn, "sess1", [])
         assert stats == {
             "inserted": 0,
@@ -439,9 +485,6 @@ class TestExecuteMergeEmpty:
             "archived": 0,
             "rejected": 0,
         }
-
-    def test_empty_candidates_no_db_writes(self, conn: sqlite3.Connection) -> None:
-        execute_merge(conn, "sess1", [])
         row = conn.execute("SELECT COUNT(*) FROM events").fetchone()
         assert row[0] == 0
 
@@ -455,8 +498,14 @@ class TestExecuteMergeStats:
             make_event(content_hash="h2", payload={"description": "Use Redis for cache"}),
         ]
         stats = execute_merge(conn, "sess1", candidates)
-        assert stats["inserted"] == 2
-        assert stats["updated"] == 0
+        assert stats == {
+            "inserted": 2,
+            "updated": 0,
+            "superseded": 0,
+            "cascaded": 0,
+            "archived": 0,
+            "rejected": 0,
+        }
 
     def test_dedup_counted_as_updated(self, conn: sqlite3.Connection) -> None:
         e = make_event(content_hash="h1")
@@ -475,11 +524,6 @@ class TestExecuteMergeStats:
         stats = execute_merge(conn, "sess1", candidates)
         assert stats["inserted"] == 1
         assert stats["updated"] == 1
-
-    def test_stats_dict_has_all_keys(self, conn: sqlite3.Connection) -> None:
-        stats = execute_merge(conn, "sess1", [make_event()])
-        for key in ("inserted", "updated", "superseded", "cascaded", "archived"):
-            assert key in stats
 
 
 # ── execute_merge — supersession ──────────────────────────────────────────────
@@ -522,38 +566,7 @@ class TestExecuteMergeSupersession:
         assert get_row(conn, tasks.content_hash)["superseded_by"] == replacement.id
         assert get_row(conn, users.content_hash)["superseded_by"] is None
 
-    def test_supersession_counted(self, conn: sqlite3.Connection) -> None:
-        old = make_event(
-            event_type="DECISION",
-            content_hash="old_hash",
-            payload={"description": "Use SQLite for persistent local storage"},
-        )
-        insert_event(conn, old)
-        new = make_event(
-            event_type="DECISION",
-            content_hash="new_hash",
-            payload={"description": "Use SQLite for persistent local data storage"},
-        )
-        stats = execute_merge(conn, "sess1", [new])
-        assert stats["superseded"] >= 1
-
-    def test_superseded_event_marked_in_db(self, conn: sqlite3.Connection) -> None:
-        old = make_event(
-            event_type="DECISION",
-            content_hash="old_hash",
-            payload={"description": "Use SQLite for persistent local storage"},
-        )
-        old_id = insert_event(conn, old)
-        new = make_event(
-            event_type="DECISION",
-            content_hash="new_hash",
-            payload={"description": "Use SQLite for persistent local data storage"},
-        )
-        execute_merge(conn, "sess1", [new])
-        row = conn.execute("SELECT superseded_by FROM events WHERE id = ?", (old_id,)).fetchone()
-        assert row["superseded_by"] is not None
-
-    def test_supersession_carries_a_reason_from_the_fixed_vocabulary(
+    def test_supersession_counts_and_records_link_reason_and_timestamp(
         self, conn: sqlite3.Connection
     ) -> None:
         """T-103 (#13): execute_merge's find_superseded(with_reasons=True) ->
@@ -570,11 +583,13 @@ class TestExecuteMergeSupersession:
             event_type="DECISION", content_hash="new_reason_hash",
             payload={"description": "Use SQLite for persistent local data storage"},
         )
-        execute_merge(conn, "sess1", [new])
-
+        stats = execute_merge(conn, "sess1", [new])
+        assert stats["superseded"] == 1
         row = conn.execute(
-            "SELECT supersede_reason, superseded_at FROM events WHERE id = ?", (old_id,)
+            "SELECT superseded_by, supersede_reason, superseded_at FROM events WHERE id = ?", (old_id,)
         ).fetchone()
+        assert new.id is not None
+        assert row["superseded_by"] == new.id
         assert row["supersede_reason"] in SUPERSEDE_REASONS
         assert row["superseded_at"] is not None
 
@@ -1216,18 +1231,14 @@ class TestExecuteMergeReplayIdempotency:
 # ── execute_merge — transaction and rollback ──────────────────────────────────
 
 class TestExecuteMergeTransaction:
-    def test_exception_writes_to_extraction_failures(
-        self, conn: sqlite3.Connection
-    ) -> None:
-        # Ensure extraction_failures table exists
-        # (it's part of the migration, so conn fixture already has it)
-        bad_event = make_event(content_hash="bad")
-        with patch(
-            "cognikernel.delta.merge._insert_or_update",
-            side_effect=RuntimeError("boom"),
-        ):
+    def test_exception_rolls_back_insert_and_records_failure(self, conn: sqlite3.Connection) -> None:
+        event = make_event(content_hash="bad")
+        # Fail after the insert so an absent rollback leaves a visible row.
+        with patch("cognikernel.delta.merge.find_superseded", side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError, match="boom"):
-                execute_merge(conn, "sess1", [bad_event])
+                execute_merge(conn, "sess1", [event])
+        assert event.id is not None
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
         row = conn.execute("SELECT * FROM extraction_failures").fetchone()
         assert row is not None
         assert row["stage"] == "delta.merge"

@@ -90,7 +90,7 @@ class TestCheckCodex:
         assert c.ok and "disabled" in c.detail
 
     def test_absent_sessions_dir_is_healthy(self, tmp_path: Path):
-        cfg = dataclasses.replace(Config(), codex_home=tmp_path / "no_codex")
+        cfg = dataclasses.replace(Config(), codex_sync_enabled=True, codex_home=tmp_path / "no_codex")
         c = check_codex(cfg)
         assert c.ok and "nothing to sync" in c.detail
 
@@ -98,6 +98,6 @@ class TestCheckCodex:
         sessions = tmp_path / "codex" / "sessions" / "2026" / "06" / "21"
         sessions.mkdir(parents=True)
         (sessions / "rollout-x.jsonl").write_text("{}", encoding="utf-8")
-        cfg = dataclasses.replace(Config(), codex_home=tmp_path / "codex")
+        cfg = dataclasses.replace(Config(), codex_sync_enabled=True, codex_home=tmp_path / "codex")
         c = check_codex(cfg)
         assert c.ok and "1 rollouts" in c.detail
