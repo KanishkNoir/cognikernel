@@ -14,6 +14,7 @@ raises: a missing dir, an unreadable file, or a malformed rollout degrades to
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -126,7 +127,26 @@ def _actors(meta: dict[str, Any], config: Config) -> tuple[str, str | None] | No
     return worker, parent
 
 
-def _single_scope(text: str, header: dict[str, Any], cwd: str) -> bool:
+def _worker_changes_revision(payload: dict[str, Any]) -> bool:
+    """The session header cannot identify the revision after a Git mutation."""
+    if payload.get("type") == "function_call" and payload.get("name") == "exec_command":
+        arguments = payload.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                return False
+        command = arguments.get("cmd") if isinstance(arguments, dict) else None
+    elif payload.get("type") == "custom_tool_call" and payload.get("name") == "exec":
+        command = payload.get("input")
+    else:
+        return False
+    from cognikernel.integration.swarm import git_revision_change
+
+    return git_revision_change(command)
+
+
+def _single_scope(text: str, header: dict[str, Any], cwd: str, *, worker: bool = False) -> bool:
     """Reject stitched rollouts, changed headers and turns from another checkout."""
     seen = False
     for entry in iter_jsonl_objects(text.splitlines()):
@@ -141,6 +161,12 @@ def _single_scope(text: str, header: dict[str, Any], cwd: str) -> bool:
             turn_cwd = payload.get("cwd", cwd)
             if not _valid_cwd(turn_cwd) or not project_paths_equivalent(turn_cwd, cwd):
                 return False
+        elif (worker and entry.get("type") == "response_item" and isinstance(payload, dict)
+              and _worker_changes_revision(payload)):
+            # There is no trusted per-call HEAD in the rollout. Do not assign
+            # new evidence to the session's earlier revision, even if it later
+            # returns to that revision. An already captured prefix stays valid.
+            return False
     return seen
 
 
@@ -227,7 +253,7 @@ def sync_codex_rollouts(
                     if f.tell() > MAX_TRANSCRIPT_BYTES:
                         reject_capture("codex", "transcript_too_large")
                         continue
-                if not _single_scope(text, meta, cwd):
+                if not _single_scope(text, meta, cwd, worker=parent is not None):
                     reject_capture("codex", "mixed_scope")
                     continue
                 git = meta.get("git")

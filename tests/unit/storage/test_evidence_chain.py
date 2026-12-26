@@ -76,6 +76,23 @@ class TestChainReconstruction:
         with pytest.raises(ValueError, match="crosses capture owners"):
             load_full_transcript(conn, second)
 
+    @pytest.mark.parametrize("worker_first", [False, True])
+    def test_replay_rejects_mixed_worker_and_ordinary_chain(self, conn, worker_first):
+        worker = {"swarm_parent": "lead", "swarm_cwd": "/checkout", "head_sha": "abc"}
+        first_metadata, second_metadata = (worker, {}) if worker_first else ({}, worker)
+        first = store_evidence(conn, "p", "s", "transcript", b"first\n", metadata=first_metadata)
+        second = store_evidence(
+            conn, "p", "s", "transcript", b"second\n", metadata=second_metadata, prev_evidence_id=first,
+        )
+        with pytest.raises(ValueError, match="crosses capture owners"):
+            load_full_transcript(conn, second)
+
+    def test_replay_rejects_ordinary_chain_across_projects(self, conn):
+        first = store_evidence(conn, "p", "s", "transcript", b"first\n")
+        second = store_evidence(conn, "other", "s", "transcript", b"second\n", prev_evidence_id=first)
+        with pytest.raises(ValueError, match="crosses capture owners"):
+            load_full_transcript(conn, second)
+
 
 class TestSliceStorageDelta:
     def test_no_cursor_returns_full_and_not_delta(self):

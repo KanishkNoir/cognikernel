@@ -29,7 +29,10 @@ def test_v22_upgrade_preserves_evidence_references_and_sequence(
         with monkeypatch.context() as patch:
             patch.setattr(migrations, "_MIGRATIONS_DIR", fixture_migrations)
             migrations.run_migrations(conn)
-        root = store_evidence(conn, "p", "s", "transcript", b"root\n")
+        # Schema 22's project-wide deduplication could reuse an identical
+        # prefix captured by a different session or source. Its successor
+        # then referred to that shared prefix, as this fixture models.
+        root = store_evidence(conn, "p", "earlier-session", "jsonl_transcript", b"root\n")
         tail = store_evidence(
             conn, "p", "s", "transcript", b"tail\n", prev_evidence_id=root,
             metadata={"head_sha": "a" * 40},

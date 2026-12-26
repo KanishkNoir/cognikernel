@@ -316,6 +316,30 @@ class TestContentIntegrity:
 # ── since filter ──────────────────────────────────────────────────────────────
 
 class TestSinceFilter:
+    def test_partial_rebuild_keeps_report_on_claim_repeated_after_cutoff(self, project_path, cfg):
+        from cognikernel.storage.reports import record_report, verifications
+
+        text = "We decided to use SQLite for local storage because it requires no server."
+        first = session_end(project_path, "first", text, config=cfg)["evidence_id"]
+        second = session_end(project_path, "second", text, config=cfg)["evidence_id"]
+        pid = hash_project_path(project_path)
+        with get_connection(get_db_path(cfg, pid)) as conn:
+            event, = conn.execute("SELECT id, evidence_id FROM events").fetchall()
+            assert event["evidence_id"] == first
+            assert record_report(conn, pid, event["id"], report_id="independent-check",
+                                 kind="check", origin_id="run", method_id="query",
+                                 source_evidence_id=first)
+            expected = verifications(conn, pid)[event["id"]]
+
+        rebuilt = rebuild_from_raw(project_path, since_evidence_id=first, config=cfg)
+        assert rebuilt["errors"] == rebuilt["reports_unmatched"] == 0
+        assert rebuilt["reports_restored"] == 1
+        with get_connection(Path(rebuilt["sidecar_path"])) as conn:
+            event, = conn.execute("SELECT id, evidence_id FROM events").fetchall()
+            assert event["evidence_id"] == second
+            assert verifications(conn, pid)[event["id"]] == expected
+            assert conn.execute("SELECT source_evidence_id FROM claim_reports").fetchone()[0] == first
+
     @pytest.mark.parametrize("after_reports", [False, True])
     def test_partial_swarm_rebuild_keeps_prior_dissent_and_original_receipt(
         self, project_path, cfg, monkeypatch, after_reports,
@@ -380,6 +404,9 @@ class TestSinceFilter:
         with get_connection(Path(partial["sidecar_path"])) as conn:
             rebuilt, = explain_claims(conn, pid, "test_redis")
             assert rebuilt["verification"] == current["verification"]
+            assert conn.execute(
+                "SELECT source_evidence_id, passed FROM swarm_observations"
+            ).fetchone()[:] == (first["evidence_id"], 0)
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
     def test_since_high_id_processes_nothing(

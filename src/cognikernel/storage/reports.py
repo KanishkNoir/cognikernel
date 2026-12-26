@@ -81,10 +81,11 @@ def record_report(
         )
         if not result.rowcount:
             prior = conn.execute(
-                "SELECT kind, origin_id, outcome, method_id FROM claim_reports WHERE event_id=? AND report_id=?",
+                "SELECT kind, origin_id, outcome, method_id, source_evidence_id "
+                "FROM claim_reports WHERE event_id=? AND report_id=?",
                 (event_id, report_id),
             ).fetchone()
-            if tuple(prior) != (kind, origin_id, outcome, method_id):
+            if tuple(prior) != (kind, origin_id, outcome, method_id, source_evidence_id):
                 raise ValueError("This report ID already identifies a different report")
             return False
         conn.execute(

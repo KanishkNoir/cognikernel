@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +42,66 @@ def test_hook_entrypoints_have_callables() -> None:
     assert len(cli._HOOK_ENTRYPOINTS) == 8
     for fn in cli._HOOK_ENTRYPOINTS.values():
         assert callable(getattr(hooks, fn)), fn
+
+
+def test_bound_posttool_and_grep_do_not_read_or_update_foreign_projects(tmp_path, monkeypatch, capsys):
+    from cognikernel.config import Config
+    from cognikernel.integration import hooks
+    from cognikernel.integration.session import init_project
+    from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
+    from cognikernel.storage.grep_cache import store_grep_result
+
+    own = tmp_path / "own"
+    other = tmp_path / "other"
+    stores = []
+    for root in (own, other):
+        (root / ".cognikernel").mkdir(parents=True)
+        (root / ".cognikernel" / "config.toml").write_text("grep_cache_enabled = true\n")
+        (root / "app").mkdir()
+        (root / "app" / "code.py").write_text("def go():\n    return 1\n")
+        init_project(root)
+        config = Config.load(project_path=root)
+        pid = resolve_project_id(root, config)
+        stores.append((pid, get_db_path(config, pid)))
+
+    other_pid, other_db = stores[1]
+    with get_connection(other_db) as conn:
+        store_grep_result(conn, other_pid, "private-specific-pattern", "app", "", "private foreign result")
+    monkeypatch.setenv("COGNIKERNEL_PROJECT_PATH", str(own))
+    payload = {"cwd": str(own), "session_id": "fixture", "tool_name": "Read",
+               "tool_input": {"file_path": str(other / "app" / "code.py")}}
+    monkeypatch.setattr(hooks, "_read_payload", lambda **kwargs: payload)
+    hooks.posttool_read_main()
+    payload["tool_name"] = "Edit"
+    hooks.posttool_main()
+    payload.update(tool_name="Grep", tool_input={"pattern": "private-specific-pattern", "path": "../other/app"},
+                   tool_response="private foreign result")
+    hooks.posttool_grep_main()
+    payload["cwd"] = str(other)
+    payload["tool_input"]["path"] = "app"
+    hooks.pretool_main()
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"] == {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+    }
+    with get_connection(other_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM read_session_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM write_session_cache").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM grep_cache").fetchone()[0] == 1
+
+    # Relative paths from a subdirectory resolve against the host cwd, not process cwd.
+    payload.update(cwd=str(own / "app"), tool_name="Read", tool_input={"file_path": "code.py"})
+    hooks.posttool_read_main()
+    payload["tool_name"] = "Edit"
+    hooks.posttool_main()
+    payload.update(tool_name="Grep", tool_input={"pattern": "local-pattern", "path": "."},
+                   tool_response="local result")
+    hooks.posttool_grep_main()
+    hooks.pretool_main()
+    assert "local result" in json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecisionReason"]
+    with get_connection(stores[0][1]) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM read_session_cache").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM write_session_cache").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM grep_cache").fetchone()[0] == 1
 
 
 def test_hook_path_does_not_import_session_stack() -> None:

@@ -17,7 +17,7 @@ from cognikernel.extraction.jsonl_converter import turns_to_transcript
 from cognikernel.extraction.pipeline import SessionMetadata, extract_session
 from cognikernel.extraction.transcript import turns_from_source
 from cognikernel.model import CLAIM_TYPES, Event
-from cognikernel.storage.evidence import RawEvidence
+from cognikernel.storage.evidence import RawEvidence, load_evidence
 from cognikernel.storage.reports import record_report, swarm_scope
 from cognikernel.utils.hashing import compute_content_hash
 
@@ -97,6 +97,17 @@ _JSON_TOOL = re.compile(r"python3? -m json\.tool " + _JSON_FILE)
 _JSON_NODE = re.compile(
     rf'''node -e "JSON\.parse\(require\('fs'\)\.readFileSync\('{_JSON_FILE}',\s*'utf8'\)\);?"'''
 )
+_GIT_REVISION_CHANGE = re.compile(
+    r"\bgit(?:\.exe)?\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+"
+    r'''(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;|&]+)\s+|(?:--[\w-]+(?:=[^\s;|&]+)?)\s+)*'''
+    r"(?:checkout|switch|reset|commit|merge|rebase|pull|cherry-pick|revert|am|bisect|update-ref|symbolic-ref|stash\s+branch)\b",
+    re.I,
+)
+
+
+def git_revision_change(command: object) -> bool:
+    """Identify ordinary Git invocations that may invalidate the worker's revision."""
+    return isinstance(command, str) and _GIT_REVISION_CHANGE.search(command) is not None
 
 
 def _pytest_node(node: str) -> str:
@@ -202,13 +213,13 @@ def _codex_result(output) -> tuple[str, int | None]:
     return "", None
 
 
-def _records(source: str, raw: str, *, delta_lines: int | None, cwd: str | None):
+def _records(source: str, raw: str, *, occurrence_starts: dict[int, int], cwd: str | None):
     """Normalize child-local messages and paired host calls in delivery order."""
     pending: dict[str, str] = {}
     lines = raw.splitlines()
     for index, line in enumerate(lines):
-        if delta_lines is not None and index == len(lines) - delta_lines:
-            yield "delta", None
+        if index in occurrence_starts:
+            yield "source", occurrence_starts[index]
         row = _object(line)
         if source == "codex_rollout":
             item = _object(row.get("payload"))
@@ -274,40 +285,56 @@ def _matches(claim: str, text: str) -> bool:
     return False
 
 
-def _reports(evidence: RawEvidence, raw: str, claims: dict[int, str], checks: list[Observation]):
-    observations: list[Observation] = []
+def _occurrence_starts(conn: sqlite3.Connection, evidence: RawEvidence) -> dict[int, int]:
+    """Map reconstructed transcript lines back to their stored occurrence IDs."""
+    chain = []
+    occurrence: RawEvidence | None = evidence
+    while occurrence is not None:
+        chain.append((occurrence.id, len(occurrence.content.decode("utf-8", errors="replace").splitlines())))
+        occurrence = (load_evidence(conn, occurrence.prev_evidence_id)
+                      if occurrence.prev_evidence_id is not None else None)
+    starts = {}
+    index = 0
+    for source, count in reversed(chain):
+        starts[index] = source
+        index += count
+    return starts
+
+
+def _reports(evidence: RawEvidence, raw: str, claims: dict[int, str], checks: list[Observation],
+             occurrence_starts: dict[int, int]):
+    observations: list[tuple[Observation, int]] = []
     parent = evidence.metadata["swarm_parent"]
-    delta_lines = len(evidence.content.splitlines()) if evidence.prev_evidence_id else None
-    current = delta_lines is None
-    for role, value in _records(evidence.source_type, raw, delta_lines=delta_lines,
+    source_id = evidence.id
+    for role, value in _records(evidence.source_type, raw, occurrence_starts=occurrence_starts,
                                 cwd=evidence.metadata.get("swarm_cwd")):
-        if role == "delta":
-            current = True
+        if role == "source":
+            source_id = value
         elif role == "boundary":
             observations.clear()
         elif role == "user":
-            observations = [Observation("repeat", "brief/" + _digest(parent, value), value)]
+            observations = [(Observation("repeat", "brief/" + _digest(parent, value), value), source_id)]
         elif role == "observation":
-            observations.append(value)
-            if current and value.kind == "check":
+            observations.append((value, source_id))
+            if source_id == evidence.id and value.kind == "check":
                 checks.append(value)
-        elif current and role == "assistant":
+        elif source_id == evidence.id and role == "assistant":
             for event_id, claim in claims.items():
                 if not claim or not _matches(claim, value):
                     continue
                 predicate = _predicate(claim)
                 found = False
-                for obs in observations:
+                for obs, observed_at in observations:
                     if obs.kind == "repeat" and _matches(claim, obs.value):
-                        yield event_id, "repeat", obs.origin, "support", None
+                        yield event_id, "repeat", obs.origin, "support", None, observed_at
                         found = True
                     elif (obs.kind == "check" and predicate and predicate.target == obs.value
                           and (not predicate.needs_src or obs.pythonpath_src)):
                         outcome = "support" if predicate.expected == obs.passed else "dispute"
-                        yield event_id, "check", obs.origin, outcome, obs.method_id
+                        yield event_id, "check", obs.origin, outcome, obs.method_id, observed_at
                         found = True
                 if not found:
-                    yield event_id, "unknown", None, "support", None
+                    yield event_id, "unknown", None, "support", None, source_id
 
 
 def capture_reports(conn: sqlite3.Connection, evidence: RawEvidence, raw: str) -> None:
@@ -332,9 +359,9 @@ def capture_reports(conn: sqlite3.Connection, evidence: RawEvidence, raw: str) -
     if not claims and not any(marker in raw for marker in ("pytest", "json.tool", "JSON.parse")):
         return
     checks: list[Observation] = []
-    local = dict.fromkeys(_reports(evidence, raw, claims, checks))
-    for eid, kind, origin, outcome, method_id in local:
-        _attach(conn, evidence, evidence.id, evidence.session_id, eid, kind, origin, outcome, method_id)
+    local = dict.fromkeys(_reports(evidence, raw, claims, checks, _occurrence_starts(conn, evidence)))
+    for eid, kind, origin, outcome, method_id, source_id in local:
+        _attach(conn, evidence, source_id, evidence.session_id, eid, kind, origin, outcome, method_id)
 
     if checks:
         with conn:

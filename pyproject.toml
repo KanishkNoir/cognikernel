@@ -29,16 +29,11 @@ dependencies = [
     # ported to the 2.x API; the fresh-install CI job starts the real server.
     "mcp>=1.0,<2",
     "tree-sitter>=0.22",
-    # Deliberately unpinned. tree-sitter-language-pack switched its binding at
-    # 1.13.0 (native `parse_bytes()`/`kind()` methods -> py-tree-sitter
-    # `parse()`/`.type` properties). This range once silently resolved to a
-    # version the extractor could not drive, which failed open and left TS/JS
-    # users with an EMPTY symbol graph. symbols/extractor.py now goes through
-    # adapters that accept BOTH shapes, so no floor bump is needed and nobody
-    # on an older pack is stranded. Verified working on 1.9.1 and 1.14.0;
-    # tests/unit/symbols/test_extractor.py::TestBindingCompatibility fails on
-    # either side if that regresses.
-    "tree-sitter-language-pack>=1.0",
+    # The extractor adapts to both 1.x parser bindings (the API changed in
+    # 1.13.0). Version 2.x removes get_parser, so a fresh install must stay on
+    # 1.x until the extractor is ported. Fresh-install CI exercises the latest
+    # compatible release; both 1.9.1 and 1.29.0 pass symbol extraction.
+    "tree-sitter-language-pack>=1.0,<2",
 ]
 
 # Optional local semantic layer (config.embedding_enabled). Off by default;

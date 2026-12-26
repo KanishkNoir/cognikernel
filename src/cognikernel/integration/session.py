@@ -988,8 +988,10 @@ def rebuild_from_raw(
                     _log.warning("rebuild.evidence_failed: evidence %s: %s", evidence_id, exc)
                     errors += 1
 
-            # Replay can assign new event IDs. Restore original report times
-            # only for claims with the same evidence, content and project.
+            # Replay can assign new event IDs and use a later occurrence as
+            # the primary evidence. Keep the original report only when the
+            # same claim identity is linked to one of its original captures.
+            # This also preserves reports on rebuilt historical claims.
             with conn:
                 conn.executemany(
                     """INSERT INTO swarm_observations
@@ -997,13 +999,22 @@ def rebuild_from_raw(
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
                     snapshot.observations,
                 )
-                conn.executemany(
+                restored = conn.executemany(
                     """INSERT INTO claim_reports(event_id, report_id, origin_id, kind, outcome, recorded_at,
                                                  source_evidence_id, method_id)
-                       SELECT id, ?, ?, ?, ?, ?, ?, ? FROM events
-                       WHERE project_id=? AND content_hash=? AND evidence_id=?""",
+                       SELECT e.id, ?, ?, ?, ?, ?, ?, ? FROM events e
+                       WHERE e.project_id=? AND e.event_type=? AND e.content_hash=?
+                         AND json_extract(e.payload, '$.swarm_scope') IS ?
+                         AND (json_extract(e.payload, '$.swarm_scope') IS NULL OR e.captured_at_sha IS ?)
+                         AND EXISTS (
+                             SELECT 1 FROM json_each(?) AS original
+                             WHERE original.value=e.evidence_id OR EXISTS (
+                                 SELECT 1 FROM event_provenance p
+                                 WHERE p.event_id=e.id AND p.raw_evidence_id=original.value
+                             )
+                         )""",
                     snapshot.reports,
-                )
+                ).rowcount
 
             # Publish a self-contained database with all WAL changes applied.
             conn.execute("PRAGMA journal_mode=DELETE")
@@ -1019,6 +1030,8 @@ def rebuild_from_raw(
         "total_extracted": total_extracted,
         "total_inserted": total_inserted,
         "total_updated": total_updated,
+        "reports_restored": restored,
+        "reports_unmatched": len(snapshot.reports) - restored,
         "errors": errors,
     }
     _log.info("rebuild.done", extra={"project_id": project_id, **result})
@@ -1082,6 +1095,8 @@ def _read_rebuild_evidence(
                     rows[dependency_id] = dict(dependency)
                     pending.append(rows[dependency_id])
 
+        _read_rebuild_observations(conn, snapshot, project_id)
+
     return snapshot
 
 
@@ -1096,11 +1111,25 @@ def _read_rebuild_reports(
     source = "r.source_evidence_id" if "source_evidence_id" in columns else "NULL"
     method = "r.method_id" if "method_id" in columns else "NULL"
     snapshot.reports = conn.execute(
-        f"""SELECT r.report_id, r.origin_id, r.kind, r.outcome, r.recorded_at,
-                   {source} AS source_evidence_id, {method}, e.project_id, e.content_hash, e.evidence_id
+        f"""WITH occurrences AS (
+                SELECT e.id AS event_id, e.evidence_id AS evidence_id
+                FROM events e JOIN raw_evidence s ON s.id=e.evidence_id
+                WHERE e.project_id=:project AND s.project_id=:project AND s.id > :cutoff
+                UNION
+                SELECT p.event_id, p.raw_evidence_id
+                FROM event_provenance p JOIN raw_evidence s ON s.id=p.raw_evidence_id
+                WHERE s.project_id=:project AND s.id > :cutoff
+            ), selected AS (
+                SELECT event_id, json_group_array(evidence_id) AS evidence_ids
+                FROM occurrences GROUP BY event_id
+            )
+            SELECT r.report_id, r.origin_id, r.kind, r.outcome, r.recorded_at,
+                   {source} AS source_evidence_id, {method}, e.project_id, e.event_type, e.content_hash,
+                   json_extract(e.payload, '$.swarm_scope'), e.captured_at_sha, selected.evidence_ids
             FROM claim_reports r JOIN events e ON e.id=r.event_id
-            WHERE e.project_id=? AND e.evidence_id > ?""",
-        (project_id, since_evidence_id),
+            JOIN selected ON selected.event_id=e.id
+            WHERE e.project_id=:project""",
+        {"project": project_id, "cutoff": since_evidence_id},
     ).fetchall()
     # A tool-only worker can supply the sole contradiction before the
     # selected claim arrives. Copy its evidence as a dependency, without
@@ -1115,6 +1144,10 @@ def _read_rebuild_reports(
                 raise ValueError(f"Missing report evidence {source_id} in project {project_id}")
             snapshot.rows[source_id] = dict(row)
 
+
+def _read_rebuild_observations(conn: sqlite3.Connection, snapshot: _RebuildSnapshot, project_id: str) -> None:
+    import json
+
     columns = {r[1] for r in conn.execute("PRAGMA table_info(swarm_observations)")}
     if columns:
         method = "o.method_id" if "method_id" in columns else "NULL"
@@ -1122,8 +1155,9 @@ def _read_rebuild_reports(
             f"""SELECT o.scope, o.node, o.origin_id, o.source_evidence_id,
                        o.passed, o.pythonpath_src, {method}
                 FROM swarm_observations o JOIN raw_evidence s ON s.id=o.source_evidence_id
-                WHERE s.project_id=? AND s.id > ?""",
-            (project_id, since_evidence_id),
+                JOIN json_each(?) AS copied ON copied.value=s.id
+                WHERE s.project_id=?""",
+            (json.dumps(list(snapshot.rows)), project_id),
         ).fetchall()
 
 

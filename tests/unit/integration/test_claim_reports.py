@@ -103,6 +103,19 @@ def test_delivery_retry_unknown_and_invalid_origins(conn):
     assert not verifications(conn, "other")
 
 
+def test_report_delivery_retry_requires_the_same_source_occurrence(conn):
+    eid = insert_event(conn, claim())
+    original = store_evidence(conn, "p", "a", "transcript", "run output")
+    other = store_evidence(conn, "p", "b", "transcript", "different output")
+    fields = dict(report_id="delivery", kind="check", origin_id="run", method_id="probe")
+    assert record_report(conn, "p", eid, source_evidence_id=original, **fields)
+    assert not record_report(conn, "p", eid, source_evidence_id=original, **fields)
+    for source in (other, None):
+        with pytest.raises(ValueError, match="different report"):
+            record_report(conn, "p", eid, source_evidence_id=source, **fields)
+    assert conn.execute("SELECT source_evidence_id FROM claim_reports").fetchone()[0] == original
+
+
 def test_concurrent_workers_forward_one_observation(tmp_db):
     with get_connection(tmp_db) as conn:
         eid = insert_event(conn, claim())

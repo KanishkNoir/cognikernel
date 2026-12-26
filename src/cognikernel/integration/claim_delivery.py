@@ -101,6 +101,7 @@ def read_claim_delivery(
     deliveries: dict[int, ClaimDelivery] = {}
     by_topic: dict[str, list[tuple[int, str, str | None]]] = defaultdict(list)
     by_check: dict[tuple[str, str | None, str | None], list[int]] = defaultdict(list)
+    by_predicate: dict[tuple[str, bool, str | None], list[tuple[int, bool, str | None]]] = defaultdict(list)
     for row, payload, key, description in workers:
         event_id = row["id"]
         recorded = (row["captured_at_sha"] or "").lower() or None
@@ -119,6 +120,12 @@ def read_claim_delivery(
             by_topic[key].append((event_id, description, recorded))
         elif payload.get("provenance") == "worker_test" and description:
             by_check[description, recorded if revision else None, cwd].append(event_id)
+            # Parse the original case-preserving target, not the topic's
+            # normalized display text. Test node paths can be case-sensitive.
+            from cognikernel.integration.swarm import _predicate
+
+            if predicate := _predicate(str(payload["description"])):
+                by_predicate[predicate.target, predicate.needs_src, cwd].append((event_id, predicate.expected, recorded))
 
     for key, group in by_topic.items():
         for event_id, description, recorded in group:
@@ -130,7 +137,17 @@ def read_claim_delivery(
             if siblings:
                 deliveries[event_id] = replace(deliveries[event_id], reason="conflict", siblings=siblings)
 
-    duplicate_checks = [ids for ids in by_check.values() if len(ids) > 1]
+    for group in by_predicate.values():
+        for event_id, expected, recorded in group:
+            siblings = tuple(sorted(
+                other for other, opposite, other_revision in group
+                if opposite != expected and (recorded == other_revision or None in (recorded, other_revision))
+            ))
+            if siblings:
+                deliveries[event_id] = replace(deliveries[event_id], reason="conflict", siblings=siblings)
+
+    duplicate_checks = [[eid for eid in ids if deliveries[eid].eligible] for ids in by_check.values()]
+    duplicate_checks = [ids for ids in duplicate_checks if len(ids) > 1]
     if duplicate_checks:
         summaries = verifications(conn, project_id, event_ids=[eid for ids in duplicate_checks for eid in ids])
         for ids in duplicate_checks:

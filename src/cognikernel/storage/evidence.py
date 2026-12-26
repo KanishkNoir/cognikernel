@@ -148,7 +148,12 @@ def load_full_transcript(conn: sqlite3.Connection, evidence_id: int) -> bytes:
         identity = (row["project_id"], row["session_id"], row["source_type"],
                     worker_scope(json.loads(row["metadata"])))
         if owner is not None and owner != identity:
-            raise ValueError("Evidence chain crosses capture owners")
+            # Schema 22 deduplicated identical bytes project-wide, so an
+            # ordinary legacy chain can reference another session or source.
+            # Preserve those historical links, but require exact ownership
+            # whenever either chunk has worker attribution.
+            if owner[0] != identity[0] or owner[3] is not None or identity[3] is not None:
+                raise ValueError("Evidence chain crosses capture owners")
         owner = identity
         chain.append(row)
         current_id = row["prev_evidence_id"]

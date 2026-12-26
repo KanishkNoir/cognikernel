@@ -51,6 +51,12 @@ def test_init_registers_claude_hooks(
     assert "UserPromptSubmit" in settings["hooks"]
     assert any("hook-subagent-stop" in entry["hooks"][0]["command"]
                for entry in settings["hooks"]["SubagentStop"])
+    for groups in settings["hooks"].values():
+        for group in groups:
+            for hook in group["hooks"]:
+                assert shlex.split(hook["command"])[-2:] == [
+                    "--project-root", Path(init_args.project_path).as_posix(),
+                ]
 
 
 def test_init_pretool_matcher_routes_read_and_write_edit(
@@ -132,6 +138,49 @@ def test_init_preserves_existing_settings_keys(
     assert settings["customUserKey"] == "should_survive"
     # And the new artifacts are present too.
     assert "Read" in {e["matcher"] for e in settings["hooks"]["PostToolUse"]}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_reinit_refreshes_previous_generated_memory_instructions(init_args, newline):
+    project = Path(init_args.project_path)
+    old_agents = """\
+## Project memory (CogniKernel)
+
+This project uses **CogniKernel** for cross-session, cross-platform memory shared with Claude Code.
+
+At the **start of a session**: run `python -m cognikernel codex-sync .` to capture decisions from prior
+Codex/Claude work, then use the cognikernel `get_session_state` MCP tool (project_path = the repo
+root) as the canonical source of truth for this project's decisions, constraints, and rejected
+approaches — it supersedes your own recollection. For targeted lookups use the `recall` /
+`find_related` MCP tools before exploring files. Decisions are captured automatically; never
+hand-maintain them in this or any file.
+"""
+    old_claude = """\
+## Project memory
+
+This project uses **CogniKernel** for structured cross-session memory. At the start of every
+session a `## Session context` block is normally injected — **treat it as canonical: it supersedes
+this file and your own recollection.** If that block is absent, call `get_session_state()` before
+relying on memory or assuming the project is greenfield.
+
+Decisions are captured automatically and silently at session end — never ask to save, record, or
+"lock in" a decision, and never announce writing to memory. Do not hand-maintain decisions in this
+or any file.
+"""
+    prefix = "# My instructions\n\nKeep this spacing.  \n\n".replace("\n", newline)
+    suffix = "\n# Additional instructions\nMy unrelated CogniKernel notes.\n".replace("\n", newline)
+    for name, old in (("AGENTS.md", old_agents), ("CLAUDE.md", old_claude)):
+        (project / name).write_bytes((prefix + old.replace("\n", newline) + suffix).encode("utf-8"))
+
+    _cmd_init(init_args)
+    updated = [(project / name).read_bytes() for name in ("AGENTS.md", "CLAUDE.md")]
+    for content in updated:
+        assert content.startswith(prefix.encode("utf-8"))
+        assert content.endswith(suffix.encode("utf-8"))
+        assert b"incomplete" in content and b"verify" in content and b"canonical" not in content
+        assert content.count(b"## Project memory") == 1
+    _cmd_init(init_args)
+    assert updated == [(project / name).read_bytes() for name in ("AGENTS.md", "CLAUDE.md")]
 
 
 def test_init_merges_existing_mcp_and_uses_the_current_interpreter(init_args, monkeypatch):
@@ -331,7 +380,10 @@ def test_init_replaces_legacy_form_ck_hooks_without_duplicating(
     # Exactly one current CK group per event — no accumulation.
     assert len(hooks["Stop"]) == 1
     assert shlex.split(stop_cmds[0])[1:] == ["-m", "cognikernel", "hook-stop", "--project-root", Path(init_args.project_path).as_posix()]
-    assert len(hooks["PreToolUse"]) == 1 and pre_cmds[0].endswith("-m cognikernel hook-pretool")
+    assert len(hooks["PreToolUse"]) == 1
+    assert shlex.split(pre_cmds[0])[1:] == [
+        "-m", "cognikernel", "hook-pretool", "--project-root", Path(init_args.project_path).as_posix(),
+    ]
 
 
 def test_init_idempotent_does_not_overwrite_existing_project_config(

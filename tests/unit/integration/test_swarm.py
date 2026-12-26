@@ -155,6 +155,44 @@ def test_late_old_branch_cannot_hide_current_dissent_and_dirty_files_qualify_che
     assert "[checked" not in recall_memory(str(project), "test_redis", config=cfg)
 
 
+@pytest.mark.parametrize("desktop", [False, True])
+def test_revision_changing_worker_cannot_attribute_later_checks_to_header(host, desktop):
+    project, cfg, _ = host
+    answer = item("message", role="assistant", content=CLAIM)
+    path = rollout(host, "switching", answer, sha="abc")
+    initial, = drain(host)
+    assert initial["verification"]["status"] == "unknown"
+    command = (item("custom_tool_call", call_id="switch", name="exec",
+                    input='text(await tools.exec_command({cmd:"git switch different"}))')
+               if desktop else call("switch", "git -C . checkout different"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write(jsonl(command, result("switch"), call("passed"), result("passed"),
+                      call("back", "git switch original"), answer))
+    after, = drain(host)
+    assert after["verification"] == initial["verification"]
+    assert sync_codex_rollouts(project, cfg)["captured"] == 0
+
+
+@pytest.mark.parametrize("same_swarm", [True, False])
+def test_opposite_test_predictions_are_withheld_without_combining_reports(host, same_swarm):
+    from cognikernel.integration.claim_delivery import read_claim_delivery
+    from cognikernel.integration.query import recall_memory
+
+    project, cfg, pid = host
+    rollout(host, "pass", item("message", role="assistant", content=f"{NODE} passes."), sha="abc")
+    rollout(host, "fail", item("message", role="assistant", content=f"./{NODE} failed."),
+            sha="abc", parent="parent" if same_swarm else "other")
+    claims = drain(host)
+    assert len(claims) == 2
+    with get_connection(get_db_path(cfg, pid)) as conn:
+        deliveries = read_claim_delivery(conn, pid, project)
+    ids = {claim["id"] for claim in claims}
+    assert all(deliveries[eid].reason == "conflict" and set(deliveries[eid].siblings) == ids - {eid} for eid in ids)
+    for block in (render_state(project, cfg), recall_memory(str(project), "test_redis", config=cfg)):
+        assert "Conflicting worker proposals withheld" in block
+        assert NODE not in block
+
+
 def test_worker_extraction_keeps_provenance_but_cannot_set_project_state(monkeypatch):
     from cognikernel.extraction.pipeline import SessionMetadata
     from cognikernel.integration.swarm import worker_events
@@ -342,6 +380,23 @@ def test_call_and_result_arrive_in_separate_deltas(host):
     assert (v["checks"], v["methods"], v["reproductions"]) == (2, 1, 1)
     assert len(v["reports"]) == 2
     assert rerun["importance"]["factors"]["repetition"] == claim["importance"]["factors"]["repetition"]
+
+
+def test_report_source_is_the_occurrence_containing_the_tool_result(host):
+    project, cfg, pid = host
+    path = rollout(host, "worker", call("a"), result("a"))
+    assert not drain(host)
+    with get_connection(get_db_path(cfg, pid)) as conn:
+        source = conn.execute("SELECT id FROM raw_evidence WHERE session_id='worker'").fetchone()[0]
+    with path.open("a", encoding="utf-8") as f:
+        f.write(jsonl(item("message", role="assistant", content=CLAIM)))
+    claim, = drain(host)
+    assert claim["verification"]["status"] == "checked"
+    assert claim["verification"]["reports"][0]["source_evidence_id"] == source
+    with path.open("a", encoding="utf-8") as f:
+        f.write(jsonl(item("message", role="assistant", content=CLAIM)))
+    repeated, = drain(host)
+    assert repeated["verification"] == claim["verification"]
 
 
 def test_late_tool_only_worker_matches_exact_scope_and_can_dispute(host):
@@ -545,3 +600,26 @@ def test_claude_bash_and_read_are_scoped_to_matching_claim(host, monkeypatch):
     assert checked["verification"]["reports"][0]["method_id"]
     assert copied["verification"]["status"] == "repeated"
     assert copied["verification"]["checks"] == 0
+
+
+def test_claude_mixed_revision_transcript_keeps_only_prior_prefix(host, monkeypatch):
+    project, cfg, pid = host
+    child = project / "worker.jsonl"
+    answer = {"type": "assistant", "message": {"content": [{"type": "text", "text": CLAIM}]}}
+    child.write_text(jsonl(answer))
+    monkeypatch.setattr(hooks, "_read_payload", lambda: {
+        "agent_transcript_path": str(child), "cwd": str(project),
+        "session_id": "lead", "agent_id": "worker",
+    })
+    hooks.subagent_stop_main()
+    initial, = drain(host)
+    with child.open("a", encoding="utf-8") as stream:
+        stream.write(jsonl({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "switch", "name": "Bash",
+             "input": {"command": "git switch another-branch"}},
+        ]}}, answer))
+    hooks.subagent_stop_main()
+    after, = drain(host)
+    assert after["verification"] == initial["verification"]
+    with get_connection(get_db_path(cfg, pid)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM raw_evidence WHERE session_id='worker'").fetchone()[0] == 1

@@ -55,7 +55,10 @@ def _read_payload(strip_bom: bool = False) -> dict:
 def _find_project_root(file_path: Path) -> Path | None:
     """Walk up to 12 parents for a dir containing .claude/settings.json."""
     current = file_path.resolve().parent if file_path.is_absolute() else file_path.parent
+    home = Path.home().resolve()
     for _ in range(12):
+        if current == home:
+            return None  # The global Claude settings do not own project memory.
         if (current / ".claude" / "settings.json").exists():
             return current
         parent = current.parent
@@ -63,6 +66,62 @@ def _find_project_root(file_path: Path) -> Path | None:
             break
         current = parent
     return None
+
+
+def _tool_scope(payload: dict, target: str = "", *, directory: bool = False) -> tuple[Path, Path] | None:
+    """Resolve tool paths relative to the host cwd, never to a different store."""
+    from dataclasses import replace
+    from cognikernel.config import Config
+    from cognikernel.storage.connection import resolve_project
+
+    try:
+        cwd = payload.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            return None
+        cwd_path = Path(cwd).resolve()
+        if not cwd_path.is_dir() or not isinstance(target, str):
+            return None
+        bound = os.environ.get("COGNIKERNEL_PROJECT_PATH")
+        if bound:
+            root = Path(bound).resolve()
+        else:
+            # An unbound legacy hook may be used by a standalone project with
+            # a store but no Claude configuration in its checkout.
+            local_config = Config.load(project_path=cwd_path)
+            registered = resolve_project(cwd_path, local_config, read_only=True)
+            if (local_config.projects_dir / f"{registered.project_id}.db").is_file():
+                root = Path(registered.project_path).resolve()
+            else:
+                root = _find_project_root(cwd_path / "_") or cwd_path
+        if not root.is_dir() or not cwd_path.is_relative_to(root):
+            return None
+        path = (cwd_path / target).resolve()
+        if not path.is_relative_to(root):
+            return None
+
+        config = Config.load(project_path=root)
+        lookup = replace(config, project_identity=None) if config.project_identity else config
+        # Check both cwd and target, including non-Git projects and a new file's
+        # existing or future parent directory. Nested registrations own their data.
+        root_id = resolve_project(root, lookup, read_only=True).project_id
+        for start in (cwd_path, path if directory or path.is_dir() else path.parent):
+            for candidate in (start, *start.parents):
+                if candidate == root:
+                    break
+                if not candidate.is_relative_to(root):
+                    return None
+                if ((candidate / ".git").exists()
+                        or (candidate / ".cognikernel" / "config.toml").is_file()
+                        or (candidate / ".claude" / "settings.json").is_file()):
+                    return None
+                if candidate.is_dir():
+                    project = resolve_project(candidate, lookup, read_only=True)
+                    if (project.project_id != root_id
+                            and (lookup.projects_dir / f"{project.project_id}.db").is_file()):
+                        return None
+        return root, path
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _pretool(decision: str, *, reason: str | None = None, context: str | None = None) -> None:
@@ -225,6 +284,16 @@ def _claude_transcript(payload: dict, project: Path, session: str, worker: str |
             return None
         if "isSidechain" in record and record["isSidechain"] is not bool(worker):
             return None
+        if worker and record.get("type") == "assistant" and isinstance(record.get("message"), dict):
+            from cognikernel.integration.swarm import git_revision_change
+
+            content = record["message"].get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if (isinstance(block, dict) and block.get("type") == "tool_use"
+                            and block.get("name") == "Bash" and isinstance(block.get("input"), dict)
+                            and git_revision_change(block["input"].get("command"))):
+                        return None
         if record.get("type") in ("user", "assistant") and isinstance(record.get("message"), dict):
             saw_message = True
     if not saw_message or (in_profile and not saw_cwd):
@@ -278,8 +347,7 @@ def posttool_grep_main() -> None:
         return
     tool_input = payload.get("tool_input", {})
     pattern = tool_input.get("pattern", "")
-    cwd = payload.get("cwd", "")
-    if not pattern or not cwd:
+    if not pattern:
         return
     path_filter = tool_input.get("path", "") or ""
     glob_filter = tool_input.get("glob", "") or ""
@@ -294,10 +362,15 @@ def posttool_grep_main() -> None:
 
         # Project-aware load (M5): grep_cache_enabled is documented as a
         # per-project key; loading only the global file made the overlay dead.
-        cfg = Config.load(project_path=cwd)
+        scope = _tool_scope(payload, path_filter, directory=True)
+        if scope is None:
+            return
+        project_root, path = scope
+        path_filter = path.relative_to(project_root).as_posix() if path != project_root else ""
+        cfg = Config.load(project_path=project_root)
         if not cfg.grep_cache_enabled:
             return
-        project_id = resolve_project_id(cwd, cfg)
+        project_id = resolve_project_id(project_root, cfg)
         db_path = get_db_path(cfg, project_id)
         if not db_path.exists():
             return
@@ -410,7 +483,6 @@ def _pretool_read(payload: dict) -> None:
     tool_input = payload.get("tool_input", {})
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     if not file_path:
         _pretool("allow")
         return
@@ -423,9 +495,12 @@ def _pretool_read(payload: dict) -> None:
         from cognikernel.storage.connection import get_connection, get_db_path, resolve_project_id
         from cognikernel.storage.migrations import run_migrations
 
-        project_root = _find_project_root(Path(file_path))
-        if project_root is None:
-            project_root = Path(cwd) if cwd else Path(file_path).parent
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
+            _pretool("allow")
+            return
+        project_root, target = scope
+        file_path = str(target)
 
         config = Config.load(project_path=project_root)
         project_id = resolve_project_id(str(project_root), config)
@@ -484,7 +559,6 @@ def _pretool_edit(payload: dict) -> None:
     tool_input = payload.get("tool_input", {}) or {}
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     diff_text = _edit_diff_text(tool_name, tool_input)
     if not diff_text.strip():
         _pretool("allow")
@@ -493,14 +567,12 @@ def _pretool_edit(payload: dict) -> None:
         from cognikernel.config import Config
         from cognikernel.integration.query import surface_prohibitions_for_edit
 
-        project_root = _find_project_root(Path(file_path)) if file_path else None
-        if project_root is None:
-            project_root = Path(cwd) if cwd else (
-                Path(file_path).parent if file_path else None
-            )
-        if project_root is None:
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
             _pretool("allow")
             return
+        project_root, target = scope
+        file_path = str(target) if file_path else ""
         config = Config.load(project_path=project_root)
         context = surface_prohibitions_for_edit(
             str(project_root),
@@ -535,11 +607,17 @@ def _pretool_grep(payload: dict) -> None:
 
         # Project-aware load (M5): must see the same overlay the PostToolUse
         # storage path sees, or the cache is written but never served.
-        cfg = Config.load(project_path=cwd)
+        scope = _tool_scope(payload, path_filter, directory=True)
+        if scope is None:
+            _pretool("allow")
+            return
+        project_root, path = scope
+        path_filter = path.relative_to(project_root).as_posix() if path != project_root else ""
+        cfg = Config.load(project_path=project_root)
         if not cfg.grep_cache_enabled:
             _pretool("allow")
             return
-        project_id = resolve_project_id(cwd, cfg)
+        project_id = resolve_project_id(project_root, cfg)
         db_path = get_db_path(cfg, project_id)
         if not db_path.exists():
             _pretool("allow")
@@ -572,11 +650,11 @@ def posttool_main() -> None:
     session_id = payload.get("session_id", "")
     if not file_path:
         return
-    abs_path = Path(file_path).resolve()
-    if not abs_path.exists():
+    scope = _tool_scope(payload, file_path)
+    if scope is None:
         return
-    project_path = _find_project_root(abs_path)
-    if project_path is None:
+    project_path, abs_path = scope
+    if not abs_path.exists():
         return
     try:
         from cognikernel.config import Config
@@ -622,7 +700,6 @@ def posttool_read_main() -> None:
     tool_input = payload.get("tool_input", {})
     file_path = tool_input.get("file_path", "")
     session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
     if not file_path or not session_id:
         return
     if _is_partial_read(tool_input):
@@ -635,9 +712,11 @@ def posttool_read_main() -> None:
         from cognikernel.storage.migrations import run_migrations
         from cognikernel.utils.paths import canonicalize_path
 
-        project_root = _find_project_root(Path(file_path))
-        if project_root is None:
-            project_root = Path(cwd) if cwd else Path(file_path).parent
+        scope = _tool_scope(payload, file_path)
+        if scope is None:
+            return
+        project_root, target = scope
+        file_path = str(target)
         config = Config.load(project_path=project_root)
         project_id = resolve_project_id(str(project_root), config)
         db_path = get_db_path(config, project_id)

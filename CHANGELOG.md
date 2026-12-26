@@ -11,6 +11,21 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.3.0]
 
+### Dependency compatibility
+
+- Keep `tree-sitter-language-pack` on its supported 1.x API. Version 2.x
+  removed `get_parser`, which disabled TypeScript and JavaScript symbol
+  extraction on fresh installs. The latest compatible 1.x release is
+  verified by the unpinned fresh-install CI job.
+
+### Recovery and rebuild
+
+- Preserve historical same-project evidence chains from before occurrence-based
+  storage, while rejecting mixed worker ownership and cross-project chains.
+- Preserve reports for claims regenerated from later evidence in partial
+  rebuilds, including observations from copied report-source dependencies.
+  Rebuild output includes counts of restored and unmatched reports.
+
 ### Swarm evidence and audit
 
 - Track the origin of worker reports, unverified claims, independent test
@@ -19,6 +34,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Derive attribution from supported host transcript tool calls and their
   observed results. CogniKernel correlates evidence with the named assertion,
   project, swarm, and recorded Git revision.
+- Retain the raw occurrence that contains the observation, including when an
+  assertion arrives in a later transcript delta. Reject a report retry that
+  changes its source identity.
 - Expose the underlying reports, evidence origins, method counts and outcomes
   through `cognikernel why` and its JSON output.
 
@@ -30,6 +48,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep worker proposals separate from policy and component state. Older or dirty
   checkouts cannot lend current verification credit. Rebuild cached projections
   on first use with the new format.
+- Treat recorded worker commands that may change Git HEAD as a mixed scope.
+  Withhold the mixed transcript while retaining any previously captured prefix.
+  Host records cannot establish revisions changed by arbitrary scripts or
+  external actions, or certify the working-tree state when a check ran.
 
 ### Handoff readiness
 
@@ -47,8 +69,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Disabling capture affects future ingestion. Stored evidence and existing jobs
   remain available.
 - Rerun `cognikernel init .` to refresh managed Claude hooks and MCP registration,
-  then restart the hosts. The MCP server limits tools and resources to its bound
-  project. Capture rejects conflicting worker ownership, and retries preserve
+  then restart the hosts. Re-init also updates recognized older generated
+  memory instructions while preserving surrounding project text. Managed hooks
+  and the MCP server limit memory access to the bound project. Capture rejects
+  conflicting worker ownership, and retries preserve
   separate evidence occurrences for different workers even when the bytes match.
 
 ### Schema 28 swarm upgrade and rollback
