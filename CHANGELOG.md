@@ -52,6 +52,11 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Withhold the mixed transcript while retaining any previously captured prefix.
   Host records cannot establish revisions changed by arbitrary scripts or
   external actions, or certify the working-tree state when a check ran.
+- Keep legacy worker claims identified by their original evidence out of
+  policy deduplication and supersession. A conflicting historical content hash
+  is moved into worker scope while its event and audit links are retained,
+  allowing the user's rule to retain its canonical identity. Previously
+  folded user claims may need a rebuild from their retained source transcripts.
 
 ### Handoff readiness
 

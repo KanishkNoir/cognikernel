@@ -51,6 +51,121 @@ def test_verbatim_echo_with_a_different_hash_keeps_the_original_claim(conn: sqli
     assert get_row(conn, "new-hash") is None
 
 
+@pytest.mark.parametrize("same_hash", [True, False])
+def test_legacy_worker_rule_cannot_absorb_human_rule(conn, same_hash):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    legacy = make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                        payload={"description": desc, "authority": "assistant_decided"})
+    legacy_id = insert_event(conn, legacy)
+    from cognikernel.storage.reports import record_report
+
+    record_report(conn, "proj1", legacy_id, report_id="legacy-report", kind="unknown")
+    human_evidence = store_evidence(conn, "proj1", "human", "transcript", desc)
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD", evidence_id=human_evidence,
+                       content_hash=legacy.content_hash if same_hash else "human-hash",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert human.id != legacy_id
+    assert get_row(conn, human.content_hash)["id"] == human.id
+    if same_hash:
+        assert human.content_hash == legacy.content_hash
+    rows = conn.execute("SELECT id, payload, superseded_by, mention_count FROM events").fetchall()
+    assert len(rows) == 2
+    assert all(row["superseded_by"] is None and row["mention_count"] == 1 for row in rows)
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='legacy-report'").fetchone()[0] == legacy_id
+    assert json.loads(next(row["payload"] for row in rows if row["id"] == human.id))["authority"] == "user_stated"
+    provenance = conn.execute("SELECT event_id, raw_evidence_id FROM event_provenance").fetchall()
+    assert {tuple(row) for row in provenance} == {(legacy_id, evidence), (human.id, human_evidence)}
+    if same_hash:
+        # A retry by either source must reach its own row after relocation.
+        worker_retry = make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                                  content_hash=legacy.content_hash, payload=legacy.payload.copy())
+        assert merge_event(conn, worker_retry) == ("updated", legacy_id)
+        assert merge_event(conn, human) == ("updated", human.id)
+        assert get_row(conn, legacy.content_hash)["id"] == human.id
+        assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+
+    from cognikernel.integration.claim_delivery import qualify_projection, read_claim_delivery
+    from cognikernel.storage.projections import rebuild_projection
+
+    projection = qualify_projection(rebuild_projection(conn, "proj1"), read_claim_delivery(conn, "proj1"))
+    assert [rec["id"] for rec in projection.hard_constraints] == [human.id]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_legacy_worker_retry_reuses_original_row_before_human_arrives(conn, direct):
+    from cognikernel.storage.reports import record_report
+
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    fields = dict(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                  payload={"description": desc, "authority": "assistant_decided"})
+    legacy = make_event(**fields)
+    original_id = insert_event(conn, legacy)
+    record_report(conn, "proj1", original_id, report_id="historical", kind="unknown")
+    retry = make_event(**{**fields, "payload": dict(fields["payload"])})
+    if direct:
+        outcome, row_id = merge_event(conn, retry)
+        assert outcome == "updated" and row_id == original_id
+    else:
+        stats = execute_merge(conn, "worker", [retry])
+        assert stats["updated"] == 1 and retry.id == original_id
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    assert get_row(conn, retry.content_hash)["id"] == original_id
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert human.id != original_id and get_row(conn, legacy.content_hash)["id"] == human.id
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='historical'").fetchone()[0] == original_id
+
+
+def test_legacy_retry_with_existing_scoped_canonical_preserves_both_rows(conn):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    def worker():
+        return make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                          payload={"description": desc, "authority": "assistant_decided"})
+
+    _, canonical_id = merge_event(conn, worker())
+    legacy = worker()
+    historical_id = insert_event(conn, legacy)
+    retry = worker()
+    assert merge_event(conn, retry) == ("updated", canonical_id)
+    assert get_row(conn, legacy.content_hash)["id"] == historical_id
+    assert get_row(conn, retry.content_hash)["id"] == canonical_id
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 2
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert get_row(conn, legacy.content_hash)["id"] == human.id
+    assert get_row(conn, retry.content_hash)["id"] == canonical_id
+    assert {row[0] for row in conn.execute("SELECT id FROM events")} == {canonical_id, historical_id, human.id}
+
+
+@pytest.mark.parametrize("worker_first", [True, False])
+def test_legacy_worker_cross_type_cannot_supersede_human_rule(conn, worker_first):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    worker = make_event(session_id="worker", evidence_id=evidence, event_type="APPROACH_ABANDONED_DO_NOT_RETRY",
+                        payload={"description": desc, "authority": "user_stated"})
+    human = make_event(session_id="human", content_hash="human-hash", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    if worker_first:
+        insert_event(conn, worker)
+        execute_merge(conn, "human", [human])
+    else:
+        execute_merge(conn, "human", [human])
+        execute_merge(conn, "worker", [worker])
+        assert worker.payload["authority"] == "assistant_decided"
+    rows = conn.execute("SELECT id, superseded_by FROM events").fetchall()
+    assert len(rows) == 2 and all(row["superseded_by"] is None for row in rows)
+
+
 def test_worker_test_keeps_its_own_receipt_without_replacing_matching_policy(conn, monkeypatch):
     monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
     description = "tests/test_cache.py::test_redis passes"

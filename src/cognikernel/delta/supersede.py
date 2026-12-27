@@ -211,6 +211,18 @@ def events_overlap(event_a: Event, event_b: Event) -> bool:
     return supersedes(desc_a, desc_b)
 
 
+def _is_worker_event(conn: sqlite3.Connection, event: Event) -> bool:
+    if is_worker_proposal(event.payload):
+        return True
+    if event.evidence_id is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM raw_evidence WHERE id=? AND project_id=? "
+        "AND json_extract(metadata, '$.swarm_parent') IS NOT NULL",
+        (event.evidence_id, event.project_id),
+    ).fetchone() is not None
+
+
 def detect_supersession(
     conn: sqlite3.Connection,
     new_event: Event,
@@ -220,17 +232,19 @@ def detect_supersession(
     Queries same-type, non-superseded events then applies overlap detection.
     Returns empty list for event types that do not support supersession.
     """
-    if new_event.event_type not in _SUPERSESSION_TYPES or is_worker_proposal(new_event.payload):
+    if new_event.event_type not in _SUPERSESSION_TYPES or _is_worker_event(conn, new_event):
         return []
 
     rows = conn.execute(
         """
-        SELECT id, payload FROM events
-        WHERE project_id    = ?
-          AND event_type    = ?
-          AND archived      = 0
-          AND superseded_by IS NULL
-          AND content_hash != ?
+        SELECT e.id, e.payload FROM events e
+        LEFT JOIN raw_evidence source ON source.id=e.evidence_id AND source.project_id=e.project_id
+        WHERE e.project_id    = ?
+          AND e.event_type    = ?
+          AND e.archived      = 0
+          AND e.superseded_by IS NULL
+          AND e.content_hash != ?
+          AND json_extract(source.metadata, '$.swarm_parent') IS NULL
         """,
         (new_event.project_id, new_event.event_type, new_event.content_hash),
     ).fetchall()
@@ -397,7 +411,7 @@ def _schema_ddl_scope(payload: dict) -> str:
 def _eligible_candidates(
     conn: sqlite3.Connection, new_event: Event,
 ) -> tuple[list[sqlite3.Row], dict[int, str]]:
-    if is_worker_proposal(new_event.payload):
+    if _is_worker_event(conn, new_event):
         return [], {}
     # Candidate types: always the same type; plus, when the new event is in the
     # choice family, the other choice-family types so a decision can supersede a
@@ -410,12 +424,14 @@ def _eligible_candidates(
 
     rows = conn.execute(
         f"""
-        SELECT id, payload, created_at, evidence_id, event_type, session_id FROM events
-        WHERE project_id    = ?
-          AND event_type    IN ({type_placeholders})
-          AND archived      = 0
-          AND superseded_by IS NULL
-          AND content_hash != ?
+        SELECT e.id, e.payload, e.created_at, e.evidence_id, e.event_type, e.session_id FROM events e
+        LEFT JOIN raw_evidence source ON source.id=e.evidence_id AND source.project_id=e.project_id
+        WHERE e.project_id    = ?
+          AND e.event_type    IN ({type_placeholders})
+          AND e.archived      = 0
+          AND e.superseded_by IS NULL
+          AND e.content_hash != ?
+          AND json_extract(source.metadata, '$.swarm_parent') IS NULL
         """,
         (new_event.project_id, *sorted(cand_types), new_event.content_hash),
     ).fetchall()
