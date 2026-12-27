@@ -162,7 +162,7 @@ flowchart LR
 ```
 
 Captures stay linked to the claims they support. When processing falls behind,
-the development branch shows an [incomplete handoff](#incomplete-handoffs).
+CogniKernel shows an [incomplete handoff](#incomplete-handoffs).
 
 ## The four hook surfaces
 

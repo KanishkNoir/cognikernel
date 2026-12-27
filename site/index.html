@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CogniKernel — Project memory for Claude Code and Codex</title>
-  <meta name="description" content="Pick up where you left off with Claude Code or Codex. CogniKernel keeps project decisions, rules and evidence in local memory, and previews evidence auditing for agent swarms.">
+  <meta name="description" content="Pick up where you left off with Claude Code or Codex. CogniKernel keeps project decisions, rules and evidence in local memory and audits what agents checked.">
   <meta name="theme-color" content="#081020" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f6f4ee" media="(prefers-color-scheme: light)">
   <link rel="canonical" href="https://kanishknoir.github.io/cognikernel/">
@@ -12,14 +12,14 @@
 
   <meta property="og:type" content="website">
   <meta property="og:title" content="CogniKernel — Pick up where you left off">
-  <meta property="og:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked in the swarm audit preview.">
+  <meta property="og:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked with swarm auditing.">
   <meta property="og:url" content="https://kanishknoir.github.io/cognikernel/">
   <meta property="og:image" content="https://kanishknoir.github.io/cognikernel/assets/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="CogniKernel — Pick up where you left off">
-  <meta name="twitter:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked in the swarm audit preview.">
+  <meta name="twitter:description" content="Local project memory across Claude Code and Codex. See what your agents actually checked with swarm auditing.">
   <meta name="twitter:image" content="https://kanishknoir.github.io/cognikernel/assets/og.png">
 
   <script>
@@ -38,7 +38,7 @@
     "name": "CogniKernel",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
-    "softwareVersion": "0.2.0",
+    "softwareVersion": "0.3.0",
     "description": "Persistent, structured project memory for Claude Code and Codex.",
     "url": "https://kanishknoir.github.io/cognikernel/",
     "downloadUrl": "https://pypi.org/project/cognikernel/",
@@ -74,13 +74,13 @@
 </svg>
 
 <div class="notice" role="note">
-  <b>v0.2.0 is available</b> · More reliable capture, recovery and memory inspection. <a href="#release">See what's new</a> · <a href="https://pypi.org/project/cognikernel/0.2.0/">PyPI release</a>
+  <b>v0.3.0 is available</b> · Swarm evidence auditing, scoped memory and safer handoffs. <a href="#release">See what's new</a> · <a href="https://pypi.org/project/cognikernel/0.3.0/">PyPI release</a>
 </div>
 
 <header class="nav" id="nav">
   <div class="shell nav-in">
     <a class="brand" href="#top" aria-label="CogniKernel home">
-      <svg aria-hidden="true"><use href="#i-kernel"/></svg>CogniKernel <span class="ver" id="ver">v0.2.0</span>
+      <svg aria-hidden="true"><use href="#i-kernel"/></svg>CogniKernel <span class="ver" id="ver">v0.3.0</span>
     </a>
     <nav class="nav-links" id="nav-links" aria-label="Sections">
       <a href="#demo">Demo</a>
@@ -140,7 +140,7 @@
           <a href="assets/cognikernel-demo.mp4">Watch the CogniKernel walkthrough</a>
         </video>
         <figcaption class="demo-caption">
-          <span>Actual Claude session and Codex MCP data. The agent swarm section previews development-build functionality.</span>
+          <span>Actual Claude session and Codex MCP data. The swarm audit was recorded on the development build leading to v0.3.0.</span>
           <a class="linkbtn" href="assets/cognikernel-demo.mp4" download>Download video</a>
         </figcaption>
       </div>
@@ -244,7 +244,7 @@
 <section id="swarm-audit" class="alt">
   <div class="shell">
     <div class="sec-head reveal">
-      <div class="section-status"><span class="eyebrow">Swarm audit</span><span class="preview-tag">v0.3.0 development preview · schema 28</span></div>
+      <div class="section-status"><span class="eyebrow">Swarm audit</span><span class="release-tag">v0.3.0 · schema 28</span></div>
       <h2>Four reports. What actually got checked?</h2>
       <p class="lede">You ask several agents to review the same change. If their reports agree, you still need to know what each agent did. CogniKernel's swarm audit traces reports to their sources and records the checks it can observe.</p>
     </div>
@@ -266,7 +266,8 @@
         <div><strong>2</strong><span>separate tests run</span></div>
       </div>
     </div>
-    <p class="note reveal">Recorded worker commands were replayed into a disposable development store. The two tests cover different claims. The preview also surfaces incomplete handoffs, conflicting proposals and results scoped to a recorded Git revision.</p>
+    <p class="note reveal">Recorded worker commands were replayed into a disposable development store. The two tests cover different claims. v0.3.0 also surfaces incomplete handoffs, conflicting proposals and results scoped to a recorded Git revision.</p>
+    <p class="note reveal">Enable <code>capture_subagents = true</code> in the project's <code>.cognikernel/config.toml</code> for automatic worker capture. Set <code>codex_sync_enabled = true</code> to allow Codex rollout capture. Both are opt-in.</p>
     <a class="linkbtn" href="#demo">Watch the recorded swarm audit in the demo <span aria-hidden="true">↗</span></a>
   </div>
 </section>
@@ -275,19 +276,19 @@
 <section id="release">
   <div class="shell">
     <div class="sec-head reveal">
-      <div class="section-status"><span class="eyebrow">Latest published release</span><span class="release-tag">v0.2.0 · schema 27</span></div>
-      <h2>Memory you can inspect and recover.</h2>
-      <p class="lede">v0.2.0 strengthens the project-memory foundation that the next phase of agent auditing builds on.</p>
+      <div class="section-status"><span class="eyebrow">Latest published release</span><span class="release-tag">v0.3.0 · schema 28</span></div>
+      <h2>Project memory with an audit trail.</h2>
+      <p class="lede">v0.3.0 adds evidence-backed swarm auditing to the cross-session, cross-platform memory foundation.</p>
     </div>
     <div class="release-grid">
-      <article class="panel lift release-card reveal"><h3>Recover interrupted work</h3><p>Evidence IDs and merge receipts survive retries. Resuming a capture avoids reapplying an earlier merge or session decay.</p></article>
-      <article class="panel lift release-card reveal"><h3>Track changes of mind</h3><p>Decision reversals are evaluated separately from repeated claims. <code>why</code> can show the extraction and supersession policy behind an event.</p></article>
-      <article class="panel lift release-card reveal"><h3>Inspect the store</h3><p>Recall and diagnostic commands use read-only inspection on initialized stores. The release CI exercises migration recovery and cross-harness behavior.</p></article>
+      <article class="panel lift release-card reveal"><h3>Audit the swarm</h3><p>Track each worker's evidence origin, distinguish repeated reports from independently observed checks, and inspect supporting or disputed results with <code>why</code>.</p></article>
+      <article class="panel lift release-card reveal"><h3>Resume with confidence</h3><p>See when captured work is still processing or needs recovery. Evidence and merge receipts survive retries without reapplying earlier work.</p></article>
+      <article class="panel lift release-card reveal"><h3>Keep decisions in scope</h3><p>Conflicting worker proposals stay available for review. Verification follows the recorded revision, and a user's recorded decisions take precedence.</p></article>
     </div>
     <div class="release-links reveal">
-      <a class="btn btn-primary" href="https://pypi.org/project/cognikernel/0.2.0/">Install v0.2.0</a>
-      <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#020">Release notes</a>
-      <a class="linkbtn" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#schema-27-upgrade-and-rollback">Schema 27 upgrade and rollback</a>
+      <a class="btn btn-primary" href="https://pypi.org/project/cognikernel/0.3.0/">Install v0.3.0</a>
+      <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#030">Release notes</a>
+      <a class="linkbtn" href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#schema-28-swarm-upgrade-and-rollback">Schema 28 upgrade and rollback</a>
     </div>
     <p class="note">Before upgrading an existing shared store, stop older writers and back up the database. Follow the version-specific upgrade notes.</p>
   </div>
@@ -627,7 +628,7 @@
       <div class="stat"><div class="v is-gold">4<small>of 4</small></div><div class="l">projects needed fewer orientation reads than with native auto-memory.</div><span class="eyebrow">§3 · passive effects</span></div>
       <div class="stat"><div class="v is-gold">0.90</div><div class="l">recall score when Codex read a store that Claude Code built. Flat memory scores 0: Codex can't read it.</div><span class="eyebrow">§1 · 13.5 of 15 probes</span></div>
       <div class="stat"><div class="v is-gold">100%<small>vs 33%</small></div><div class="l">of abandoned approaches recalled on Relay. Auto-memory re-proposed dead ends the project had ruled out.</div><span class="eyebrow">§2 · graveyard probes</span></div>
-      <div class="stat"><div class="v" id="stat-ver">0.2.0</div><div class="l">the current release on PyPI. Apache-2.0, tested in CI on Linux and Windows.</div><span class="eyebrow" id="stat-stars">Open source</span></div>
+      <div class="stat"><div class="v" id="stat-ver">0.3.0</div><div class="l">the current release on PyPI. Apache-2.0, tested in CI on Linux and Windows.</div><span class="eyebrow" id="stat-stars">Open source</span></div>
     </div>
 
     <div class="charts">
@@ -717,7 +718,7 @@
           <span class="num">2</span>
           <div>
             <h3>Set up the project</h3>
-            <p>Registers the project and installs hooks and MCP for Claude Code and Codex.</p>
+            <p>Registers the project and installs hooks and MCP for Claude Code and Codex. Rerun initialization after upgrading to refresh managed integrations.</p>
             <div class="cmd"><code><span class="pr">$ </span>cognikernel init .</code><button class="copy" type="button" data-copy="cognikernel init ." aria-label="Copy"><svg class="cp"><use href="#i-copy"/></svg><svg class="ok"><use href="#i-check"/></svg></button></div>
             <div class="cmd"><code><span class="pr">$ </span>cognikernel install-heads <span class="cm"># ~270 MB, one-time, sha256-verified</span></code><button class="copy" type="button" data-copy="cognikernel install-heads" aria-label="Copy"><svg class="cp"><use href="#i-copy"/></svg><svg class="ok"><use href="#i-check"/></svg></button></div>
           </div>
@@ -736,7 +737,7 @@
           <div class="bar"><i></i><i></i><i></i><span>cognikernel doctor .</span></div>
 <pre><span class="dim">-- subsystem health -----------------------------------------</span>
   <span class="ok">[OK]</span> config           : global + project config parse clean
-  <span class="ok">[OK]</span> schema           : v27 (v0.2.0)
+  <span class="ok">[OK]</span> schema           : v28 (v0.3.0)
   <span class="ok">[OK]</span> fts5             : available (lexical retrieval active)
   <span class="ok">[OK]</span> embedding        : model loaded
   <span class="ok">[OK]</span> salience_head    : installed, loads from ~/.cognikernel/models/salience_v2
@@ -747,7 +748,7 @@
 
 status     : <span class="ok">OK</span></pre>
         </div>
-        <p class="note">Illustrative v0.2.0 health output. <code>doctor</code> reports the detected schema and subsystem status. Optional encoder installation is reported separately.</p>
+        <p class="note">Illustrative v0.3.0 health output with Codex capture enabled. <code>doctor</code> reports the detected schema and subsystem status. Optional encoder installation is reported separately.</p>
         <div class="panel done"><b>That's it.</b> Start a Claude Code session in the project. Decisions are captured when it ends and injected as a compact block the next time you start.</div>
       </div>
     </div>
@@ -809,7 +810,7 @@ status     : <span class="ok">OK</span></pre>
         </details>
         <details>
           <summary><span>Which version contains swarm auditing?</span></summary>
-          <div class="a"><p>v0.2.0 is the published release with schema 27 and project-memory provenance. The swarm audit shown in the <a href="#demo">demo</a> was recorded on the v0.3.0 schema-28 development candidate. Follow its version-specific upgrade steps before changing a shared store.</p></div>
+          <div class="a"><p>v0.3.0 includes swarm auditing and schema 28. The <a href="#demo">demo</a> was recorded on the development build leading to this release. Stop older writers, back up existing stores, and follow the <a href="https://github.com/KanishkNoir/cognikernel/blob/main/CHANGELOG.md#schema-28-swarm-upgrade-and-rollback">schema 28 upgrade steps</a> before opening a shared store.</p></div>
         </details>
       </div>
     </div>
@@ -828,7 +829,7 @@ status     : <span class="ok">OK</span></pre>
       <circle cx="116" cy="70" r="4" fill="var(--blue)"/><circle cx="37.5" cy="37.5" r="4" fill="var(--blue)"/><circle cx="70" cy="136" r="3.5" fill="var(--gold)"/>
     </svg>
     <h2>Start tomorrow where you stopped today.</h2>
-    <p class="lede">Give your project local memory. Keep your decisions available across Claude Code and Codex, and explore the swarm audit preview.</p>
+    <p class="lede">Give your project local memory. Keep your decisions available across Claude Code and Codex, and audit your agents' evidence.</p>
     <div class="hero-cta">
       <a class="btn btn-primary" href="#get-started">Get Started <svg><use href="#i-arrow"/></svg></a>
       <a class="btn btn-ghost" href="https://github.com/KanishkNoir/cognikernel"><svg><use href="#i-github"/></svg>View on GitHub</a>
