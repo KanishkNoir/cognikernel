@@ -124,6 +124,37 @@ def _relocate_worker_retry(conn: sqlite3.Connection, event: Event, original_hash
                 (event.content_hash, legacy["id"], event.project_id, event.content_hash),
             )
 
+def _corroborated_worker_scope(
+    conn: sqlite3.Connection, project_id: str, evidence_id: int | None, revision: str | None,
+) -> str | None:
+    """Only use a worker scope corroborated by its own raw source and revision."""
+    from cognikernel.storage.reports import swarm_scope
+
+    source = _worker_evidence(conn, project_id, evidence_id)
+    if source is None:
+        return None
+    metadata = json.loads(source["metadata"])
+    parent = metadata.get("swarm_parent")
+    if not parent or metadata.get("head_sha") != revision:
+        return None
+    return swarm_scope(project_id, source["source_type"], parent, revision, metadata.get("swarm_cwd"))
+
+
+def _restore_worker_scope(conn: sqlite3.Connection, event: Event, row: sqlite3.Row) -> None:
+    """Restore only a scope corroborated by both occurrences and the stored revision."""
+    payload = json.loads(row["payload"])
+    scope = event.payload.get("swarm_scope")
+    if not scope or payload.get("swarm_scope") is not None or row["event_type"] != event.event_type:
+        return
+    if (row["captured_at_sha"] != event.captured_at_sha
+            or _corroborated_worker_scope(conn, event.project_id, event.evidence_id, event.captured_at_sha) != scope
+            or _corroborated_worker_scope(conn, event.project_id, row["evidence_id"], row["captured_at_sha"]) != scope):
+        return
+    payload["swarm_scope"] = scope
+    conn.execute("UPDATE events SET payload=? WHERE id=?",
+                 (json.dumps(payload, sort_keys=True, separators=(",", ":")), row["id"]))
+
+
 def merge_event(conn: sqlite3.Connection, event: Event) -> tuple[str, int]:
     """Insert an event or increment its mention_count on hash collision.
 
@@ -451,9 +482,25 @@ def _insert_or_update(
     if worker:
         _relocate_worker_retry(conn, event, original_worker_hash)
     collision = conn.execute(
-        "SELECT id, event_type, payload, evidence_id FROM events WHERE project_id=? AND content_hash=?",
+        "SELECT id, event_type, payload, evidence_id, captured_at_sha FROM events WHERE project_id=? AND content_hash=?",
         (event.project_id, event.content_hash),
     ).fetchone()
+    if collision and worker and _worker_evidence(conn, event.project_id, collision["evidence_id"]):
+        scope = event.payload.get("swarm_scope")
+        if (scope and json.loads(collision["payload"]).get("swarm_scope") is None
+                and _corroborated_worker_scope(conn, event.project_id, event.evidence_id, event.captured_at_sha) == scope
+                and (collision["event_type"] != event.event_type
+                     or collision["captured_at_sha"] != event.captured_at_sha
+                     or _corroborated_worker_scope(conn, event.project_id, collision["evidence_id"],
+                                                   collision["captured_at_sha"]) != scope)):
+            # The new source can support its own claim, but the historical
+            # record has contradictory attribution. Retain the old event and
+            # its audit history separately from the corroborated scoped claim.
+            historical_hash = hashlib.sha256(json.dumps(
+                ("legacy-unverified-worker", event.project_id, collision["id"], event.content_hash),
+            ).encode()).hexdigest()
+            conn.execute("UPDATE events SET content_hash=? WHERE id=?", (historical_hash, collision["id"]))
+            collision = None
     if collision and worker != bool(is_worker_proposal(json.loads(collision["payload"])) or
                                     _worker_evidence(conn, event.project_id, collision["evidence_id"])):
         if not worker:
@@ -497,10 +544,13 @@ def _insert_or_update(
         if not conn.in_transaction:
             raise
         row = conn.execute(
-            "SELECT id, session_id FROM events WHERE project_id = ? AND content_hash = ?",
+            "SELECT id, session_id, payload, evidence_id, captured_at_sha, event_type "
+            "FROM events WHERE project_id = ? AND content_hash = ?",
             (event.project_id, event.content_hash),
         ).fetchone()
         row_id = row["id"]
+        if worker:
+            _restore_worker_scope(conn, event, row)
         # F9: mention/weight bumps credit CROSS-SESSION restatements only.
         # Under delta ingest (I2), an in-session duplicate is overwhelmingly the
         # overlap window re-extracting the same lines on the next firing — not a
