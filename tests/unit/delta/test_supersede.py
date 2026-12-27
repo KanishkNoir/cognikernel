@@ -31,6 +31,58 @@ from cognikernel.storage.events import Event
 class TestFindSuperseded:
     """Hybrid finder: semantic + temporal + authority gates over lexical OR."""
 
+    def test_legacy_worker_evidence_is_excluded_before_policy_shortlist(self, conn, monkeypatch):
+        np = pytest.importorskip("numpy")
+        from cognikernel.delta import supersede, supersede_xenc
+        from cognikernel.storage.evidence import store_evidence
+
+        worker_source = store_evidence(conn, "proj1", "worker", "transcript", "worker rule",
+                                       metadata={"swarm_parent": "lead"})
+        worker = seed_event(conn, content_hash="worker-rule", created_at=1000, evidence_id=worker_source,
+                            payload={"description": "Use replicas for the durable billing archive."})
+        old_text = "Use SQLite for the durable billing archive."
+        parent = seed_event(conn, content_hash="parent-rule", created_at=1000,
+                            payload={"description": old_text, "authority": "user_stated"})
+        incoming = make_event(content_hash="new-rule", created_at=2000,
+                              payload={"description": "Use Postgres for the durable billing archive.",
+                                       "authority": "user_stated"})
+        vectors = {worker: np.array([1.0, 0.0]), parent: np.array([0.9, 0.0])}
+        monkeypatch.setattr(supersede, "_XENC_MAX_CANDIDATES", 1)
+        monkeypatch.setattr(supersede, "descriptions_overlap", lambda *_: False)
+        monkeypatch.setattr(supersede, "subject_supersedes", lambda *_: False)
+        monkeypatch.setattr("cognikernel.embedding.store.load_embeddings", lambda *_: vectors)
+        monkeypatch.setattr(supersede_xenc, "is_available", lambda: True)
+        monkeypatch.setattr(supersede_xenc, "deployed_min", lambda: 0.97)
+        pairs = []
+
+        def score(batch):
+            pairs.extend(batch)
+            return [0.99] * len(batch)
+
+        monkeypatch.setattr(supersede_xenc, "prob_supersedes_batch", score)
+        result = find_superseded(conn, incoming, use_embeddings=False, use_cross_encoder=True,
+                                 with_reasons=True, query_embedding=np.array([1, 0], dtype="float32"))
+        assert result == [(parent, "cross_encoder")]
+        assert pairs == [(incoming.payload["description"], old_text)]
+
+    def test_legacy_worker_cannot_supersede_or_be_a_policy_candidate(self, conn):
+        from cognikernel.storage.evidence import store_evidence
+
+        worker_source = store_evidence(conn, "proj1", "worker", "transcript", "worker rule",
+                                       metadata={"swarm_parent": "lead"})
+        text = "Use SQLite for local storage and the durable billing archive."
+        parent = seed_event(conn, content_hash="parent-rule", created_at=1000,
+                            payload={"description": text, "authority": "user_stated"})
+        seed_event(conn, content_hash="worker-rule", created_at=1000, evidence_id=worker_source,
+                   payload={"description": text, "authority": "user_stated"})
+        incoming = make_event(content_hash="new-rule", created_at=2000,
+                              payload={"description": text, "authority": "user_stated"})
+        assert detect_supersession(conn, incoming) == [parent]
+        assert find_superseded(conn, incoming, use_embeddings=False) == [parent]
+        incoming.evidence_id = worker_source
+        assert detect_supersession(conn, incoming) == []
+        assert find_superseded(conn, incoming, use_embeddings=False) == []
+
     def test_cross_encoder_only_scores_eligible_pairs_in_the_original_shortlist(self, conn, monkeypatch):
         np = pytest.importorskip("numpy")
         from cognikernel.delta import supersede, supersede_xenc

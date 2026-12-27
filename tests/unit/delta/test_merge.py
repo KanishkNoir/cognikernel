@@ -51,6 +51,220 @@ def test_verbatim_echo_with_a_different_hash_keeps_the_original_claim(conn: sqli
     assert get_row(conn, "new-hash") is None
 
 
+@pytest.mark.parametrize("same_hash", [True, False])
+def test_legacy_worker_rule_cannot_absorb_human_rule(conn, same_hash):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    legacy = make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                        payload={"description": desc, "authority": "assistant_decided"})
+    legacy_id = insert_event(conn, legacy)
+    from cognikernel.storage.reports import record_report
+
+    record_report(conn, "proj1", legacy_id, report_id="legacy-report", kind="unknown")
+    human_evidence = store_evidence(conn, "proj1", "human", "transcript", desc)
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD", evidence_id=human_evidence,
+                       content_hash=legacy.content_hash if same_hash else "human-hash",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert human.id != legacy_id
+    assert get_row(conn, human.content_hash)["id"] == human.id
+    if same_hash:
+        assert human.content_hash == legacy.content_hash
+    rows = conn.execute("SELECT id, payload, superseded_by, mention_count FROM events").fetchall()
+    assert len(rows) == 2
+    assert all(row["superseded_by"] is None and row["mention_count"] == 1 for row in rows)
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='legacy-report'").fetchone()[0] == legacy_id
+    assert json.loads(next(row["payload"] for row in rows if row["id"] == human.id))["authority"] == "user_stated"
+    provenance = conn.execute("SELECT event_id, raw_evidence_id FROM event_provenance").fetchall()
+    assert {tuple(row) for row in provenance} == {(legacy_id, evidence), (human.id, human_evidence)}
+    if same_hash:
+        # A retry by either source must reach its own row after relocation.
+        worker_retry = make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                                  content_hash=legacy.content_hash, payload=legacy.payload.copy())
+        assert merge_event(conn, worker_retry) == ("updated", legacy_id)
+        assert merge_event(conn, human) == ("updated", human.id)
+        assert get_row(conn, legacy.content_hash)["id"] == human.id
+        assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+
+    from cognikernel.integration.claim_delivery import qualify_projection, read_claim_delivery
+    from cognikernel.storage.projections import rebuild_projection
+
+    projection = qualify_projection(rebuild_projection(conn, "proj1"), read_claim_delivery(conn, "proj1"))
+    assert [rec["id"] for rec in projection.hard_constraints] == [human.id]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_legacy_worker_retry_reuses_original_row_before_human_arrives(conn, direct):
+    from cognikernel.storage.reports import record_report
+
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    fields = dict(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                  payload={"description": desc, "authority": "assistant_decided"})
+    legacy = make_event(**fields)
+    original_id = insert_event(conn, legacy)
+    record_report(conn, "proj1", original_id, report_id="historical", kind="unknown")
+    retry = make_event(**{**fields, "payload": dict(fields["payload"])})
+    if direct:
+        outcome, row_id = merge_event(conn, retry)
+        assert outcome == "updated" and row_id == original_id
+    else:
+        stats = execute_merge(conn, "worker", [retry])
+        assert stats["updated"] == 1 and retry.id == original_id
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    assert get_row(conn, retry.content_hash)["id"] == original_id
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert human.id != original_id and get_row(conn, legacy.content_hash)["id"] == human.id
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='historical'").fetchone()[0] == original_id
+
+
+def test_legacy_retry_with_existing_scoped_canonical_preserves_both_rows(conn):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    def worker():
+        return make_event(session_id="worker", evidence_id=evidence, event_type="CONSTRAINT_HARD",
+                          payload={"description": desc, "authority": "assistant_decided"})
+
+    _, canonical_id = merge_event(conn, worker())
+    legacy = worker()
+    historical_id = insert_event(conn, legacy)
+    retry = worker()
+    assert merge_event(conn, retry) == ("updated", canonical_id)
+    assert get_row(conn, legacy.content_hash)["id"] == historical_id
+    assert get_row(conn, retry.content_hash)["id"] == canonical_id
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 2
+    human = make_event(session_id="human", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    execute_merge(conn, "human", [human])
+    assert get_row(conn, legacy.content_hash)["id"] == human.id
+    assert get_row(conn, retry.content_hash)["id"] == canonical_id
+    assert {row[0] for row in conn.execute("SELECT id FROM events")} == {canonical_id, historical_id, human.id}
+
+
+@pytest.mark.parametrize("human_first", [False, True])
+@pytest.mark.parametrize("matching_revision", [False, True])
+@pytest.mark.parametrize("provenance_only", [False, True])
+def test_legacy_worker_retry_restores_corroborated_report_scope(conn, human_first, matching_revision, provenance_only):
+    from cognikernel.delta.merge import _scoped_worker_hash
+    from cognikernel.integration.swarm import capture_reports
+    from cognikernel.storage.evidence import load_evidence
+    from cognikernel.storage.reports import record_report, verifications
+
+    node = "tests/test_cache.py::test_redis"
+    description = f"{node} passes"
+    metadata = {"swarm_parent": "lead", "swarm_cwd": "/project", "head_sha": "abc"}
+    original = store_evidence(conn, "proj1", "worker", "codex_rollout", description, metadata=metadata)
+    legacy = make_event(session_id="worker", evidence_id=original, event_type="CONSTRAINT_SOFT", decision_key="",
+                        captured_at_sha="abc" if matching_revision else "def",
+                        payload={"description": description, "authority": "assistant_decided",
+                                 **({"provenance": "worker_test"} if provenance_only else {})})
+    legacy_id = insert_event(conn, legacy)
+    assert record_report(conn, "proj1", legacy_id, report_id="historical", kind="unknown")
+    source = conn.execute("SELECT metadata, source_type FROM raw_evidence WHERE id=?", (original,)).fetchone()
+    scope, scoped_hash = _scoped_worker_hash("proj1", legacy.event_type, legacy.content_hash, source)
+    if human_first:
+        human = make_event(session_id="human", event_type=legacy.event_type,
+                           content_hash=legacy.content_hash, payload={"description": description, "authority": "user_stated"})
+        execute_merge(conn, "human", [human])
+
+    items = [
+        {"type": "function_call", "name": "exec_command", "call_id": "run",
+         "arguments": json.dumps({"cmd": "python -m pytest -v"})},
+        {"type": "function_call_output", "call_id": "run", "output": json.dumps({"exit_code": 0, "output": f"{node} PASSED [100%]"})},
+        {"type": "message", "role": "assistant", "content": description},
+    ]
+    raw = "\n".join(json.dumps({"type": "response_item", "payload": item}) for item in items) + "\n"
+    retry_source = store_evidence(conn, "proj1", "worker", "codex_rollout", raw, metadata=metadata)
+    already_scoped = human_first and not provenance_only
+    retry = make_event(session_id="worker", evidence_id=retry_source, event_type=legacy.event_type, decision_key="",
+                       captured_at_sha="abc", content_hash=scoped_hash if already_scoped else legacy.content_hash,
+                       payload={**legacy.payload, **({"swarm_scope": scope} if already_scoped else {})})
+    stats = execute_merge(conn, "worker", [retry])
+    assert stats["updated" if matching_revision else "inserted"] == 1
+    assert (retry.id == legacy_id) == matching_revision
+    capture_reports(conn, load_evidence(conn, retry_source), raw)
+    stored = conn.execute("SELECT payload, captured_at_sha, evidence_id FROM events WHERE id=?", (legacy_id,)).fetchone()
+    assert stored["captured_at_sha"] == legacy.captured_at_sha
+    assert stored["evidence_id"] == original
+    assert json.loads(stored["payload"]) == {**legacy.payload, **({"swarm_scope": scope} if matching_revision else {})}
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='historical'").fetchone()[0] == legacy_id
+    if matching_revision:
+        assert verifications(conn, "proj1")[legacy_id].checks == 1
+        assert record_report(conn, "proj1", legacy_id, report_id="manual", kind="unknown", source_evidence_id=retry_source)
+        other = store_evidence(conn, "proj1", "foreign", "codex_rollout", raw,
+                               metadata={**metadata, "swarm_parent": "foreign"})
+        with pytest.raises(ValueError, match="worker claim scope"):
+            record_report(conn, "proj1", legacy_id, report_id="foreign", kind="unknown", source_evidence_id=other)
+    else:
+        assert verifications(conn, "proj1")[legacy_id].checks == 0
+        assert verifications(conn, "proj1")[retry.id].checks == 1
+        with pytest.raises(ValueError, match="worker claim scope"):
+            record_report(conn, "proj1", legacy_id, report_id="manual", kind="unknown", source_evidence_id=retry_source)
+        assert record_report(conn, "proj1", retry.id, report_id="manual", kind="unknown", source_evidence_id=retry_source)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_legacy_worker_same_object_retries_after_provenance_link_failure(conn, monkeypatch, direct):
+    from copy import deepcopy
+    from cognikernel.storage import evidence as evidence_module
+    from cognikernel.storage.reports import record_report
+
+    metadata = {"swarm_parent": "lead", "head_sha": "abc"}
+    description = "Use SQLite for local storage"
+    original = store_evidence(conn, "proj1", "worker", "codex_rollout", description, metadata=metadata)
+    legacy = make_event(session_id="worker", evidence_id=original, captured_at_sha="abc")
+    legacy_id = insert_event(conn, legacy)
+    assert record_report(conn, "proj1", legacy_id, report_id="historical", kind="unknown")
+    current = store_evidence(conn, "proj1", "worker", "codex_rollout", description + ".", metadata=metadata)
+    retry = make_event(session_id="worker", evidence_id=current, captured_at_sha="abc")
+    before = deepcopy(retry)
+
+    def merge():
+        return merge_event(conn, retry) if direct else execute_merge(conn, "worker", [retry])
+
+    with monkeypatch.context() as scoped:
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected provenance failure")
+        scoped.setattr(evidence_module, "link_event_provenance", fail)
+        with pytest.raises(RuntimeError, match="injected provenance failure"):
+            merge()
+    assert retry == before
+    assert get_row(conn, before.content_hash)["id"] == legacy_id
+    result = merge()
+    if direct:
+        assert result == ("updated", legacy_id)
+    else:
+        assert result["updated"] == 1 and retry.id == legacy_id
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    assert get_row(conn, retry.content_hash)["id"] == legacy_id
+    assert conn.execute("SELECT event_id FROM claim_reports WHERE report_id='historical'").fetchone()[0] == legacy_id
+
+
+@pytest.mark.parametrize("worker_first", [True, False])
+def test_legacy_worker_cross_type_cannot_supersede_human_rule(conn, worker_first):
+    desc = "Never use SQLite for shared production storage"
+    evidence = store_evidence(conn, "proj1", "worker", "codex_rollout", desc,
+                              metadata={"swarm_parent": "lead"})
+    worker = make_event(session_id="worker", evidence_id=evidence, event_type="APPROACH_ABANDONED_DO_NOT_RETRY",
+                        payload={"description": desc, "authority": "user_stated"})
+    human = make_event(session_id="human", content_hash="human-hash", event_type="CONSTRAINT_HARD",
+                       payload={"description": desc, "authority": "user_stated"})
+    if worker_first:
+        insert_event(conn, worker)
+        execute_merge(conn, "human", [human])
+    else:
+        execute_merge(conn, "human", [human])
+        execute_merge(conn, "worker", [worker])
+        assert worker.payload["authority"] == "assistant_decided"
+    rows = conn.execute("SELECT id, superseded_by FROM events").fetchall()
+    assert len(rows) == 2 and all(row["superseded_by"] is None for row in rows)
+
+
 def test_worker_test_keeps_its_own_receipt_without_replacing_matching_policy(conn, monkeypatch):
     monkeypatch.setattr("cognikernel.embedding.model.embed_text", lambda _: None)
     description = "tests/test_cache.py::test_redis passes"
@@ -1237,7 +1451,7 @@ class TestExecuteMergeTransaction:
         with patch("cognikernel.delta.merge.find_superseded", side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError, match="boom"):
                 execute_merge(conn, "sess1", [event])
-        assert event.id is not None
+        assert event.id is None
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
         row = conn.execute("SELECT * FROM extraction_failures").fetchone()
         assert row is not None

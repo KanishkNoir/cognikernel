@@ -15,10 +15,12 @@ back on exception.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
 import time
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -33,7 +35,7 @@ from cognikernel.delta.supersede import (
     supersedes,
 )
 from cognikernel.embedding.input import embedding_input
-from cognikernel.model import is_worker_proposal
+from cognikernel.model import CLAIM_TYPES, is_worker_proposal
 from cognikernel.quality.gate import admit, apply_verdict
 from cognikernel.storage.events import (
     MAX_EVENT_WEIGHT,
@@ -66,14 +68,106 @@ _DEDUP_PRIORITY: dict[str, int] = {
     "APPROACH_ABANDONED": 3,               # lowest
 }
 
+
+def _worker_evidence(conn: sqlite3.Connection, project_id: str, evidence_id: int | None):
+    if evidence_id is None:
+        return None
+    return conn.execute(
+        "SELECT metadata, source_type FROM raw_evidence WHERE project_id=? AND id=? "
+        "AND json_extract(metadata,'$.swarm_parent') IS NOT NULL",
+        (project_id, evidence_id),
+    ).fetchone()
+
+
+def _scoped_worker_hash(project_id: str, event_type: str, content_hash: str, evidence) -> tuple[str, str]:
+    from cognikernel.storage.reports import swarm_scope
+    from cognikernel.utils.hashing import compute_content_hash
+
+    metadata = json.loads(evidence["metadata"])
+    scope = swarm_scope(project_id, evidence["source_type"], metadata["swarm_parent"],
+                        metadata.get("head_sha"), metadata.get("swarm_cwd"))
+    digest = hashlib.sha256(json.dumps((scope, content_hash), ensure_ascii=True).encode()).hexdigest()[:32]
+    return scope, compute_content_hash(event_type, digest)
+
+
+def _legacy_worker_candidate(conn: sqlite3.Connection, event: Event) -> bool:
+    if event.payload.get("swarm_scope"):
+        return True
+    evidence = _worker_evidence(conn, event.project_id, event.evidence_id)
+    if evidence is None:
+        return is_worker_proposal(event.payload)
+    scope, scoped_hash = _scoped_worker_hash(event.project_id, event.event_type, event.content_hash, evidence)
+    event.payload["swarm_scope"] = scope
+    if event.payload.get("authority") == "user_stated":
+        event.payload["authority"] = "assistant_decided"
+    event.content_hash = scoped_hash
+    return True
+
+
+def _relocate_worker_retry(conn: sqlite3.Connection, event: Event, original_hash: str) -> None:
+    if original_hash == event.content_hash:
+        return
+    legacy = conn.execute(
+        "SELECT id, event_type, evidence_id, payload FROM events WHERE project_id=? AND content_hash=?",
+        (event.project_id, original_hash),
+    ).fetchone()
+    if legacy and legacy["event_type"] == event.event_type and not json.loads(legacy["payload"]).get("swarm_scope"):
+        source = _worker_evidence(conn, event.project_id, legacy["evidence_id"])
+        if source is not None and _scoped_worker_hash(
+            event.project_id, legacy["event_type"], original_hash, source,
+        )[1] == event.content_hash:
+            # A retry of the same scoped legacy claim must update its existing
+            # row. If a scoped row already exists, retain the historical row
+            # and let the normal unique-hash path select the scoped canonical.
+            conn.execute(
+                "UPDATE events SET content_hash=? WHERE id=? AND NOT EXISTS "
+                "(SELECT 1 FROM events WHERE project_id=? AND content_hash=?)",
+                (event.content_hash, legacy["id"], event.project_id, event.content_hash),
+            )
+
+def _corroborated_worker_scope(
+    conn: sqlite3.Connection, project_id: str, evidence_id: int | None, revision: str | None,
+) -> str | None:
+    """Only use a worker scope corroborated by its own raw source and revision."""
+    from cognikernel.storage.reports import swarm_scope
+
+    source = _worker_evidence(conn, project_id, evidence_id)
+    if source is None:
+        return None
+    metadata = json.loads(source["metadata"])
+    parent = metadata.get("swarm_parent")
+    if not parent or metadata.get("head_sha") != revision:
+        return None
+    return swarm_scope(project_id, source["source_type"], parent, revision, metadata.get("swarm_cwd"))
+
+
+def _restore_worker_scope(conn: sqlite3.Connection, event: Event, row: sqlite3.Row) -> None:
+    """Restore only a scope corroborated by both occurrences and the stored revision."""
+    payload = json.loads(row["payload"])
+    scope = event.payload.get("swarm_scope")
+    if not scope or payload.get("swarm_scope") is not None or row["event_type"] != event.event_type:
+        return
+    if (row["captured_at_sha"] != event.captured_at_sha
+            or _corroborated_worker_scope(conn, event.project_id, event.evidence_id, event.captured_at_sha) != scope
+            or _corroborated_worker_scope(conn, event.project_id, row["evidence_id"], row["captured_at_sha"]) != scope):
+        return
+    payload["swarm_scope"] = scope
+    conn.execute("UPDATE events SET payload=? WHERE id=?",
+                 (json.dumps(payload, sort_keys=True, separators=(",", ":")), row["id"]))
+
+
 def merge_event(conn: sqlite3.Connection, event: Event) -> tuple[str, int]:
     """Insert an event or increment its mention_count on hash collision.
 
     Returns ("inserted", row_id) or ("updated", row_id).
     Commits after the operation — use _insert_or_update() inside transactions.
     """
-    outcome, row_id = _insert_or_update(conn, event)
-    conn.commit()
+    candidate = deepcopy(event)
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        outcome, row_id = _insert_or_update(conn, candidate)
+    event.__dict__.update(candidate.__dict__)
     return outcome, row_id
 
 
@@ -118,6 +212,9 @@ def execute_merge(
         evidence_id = candidates[0].evidence_id
     if not candidates and evidence_id is None:
         return stats
+    original_candidates = candidates
+    candidates = [deepcopy(event) for event in original_candidates]
+    admitted_indices = []
 
     merge_policy = None
     extractor_version = "cognikernel.v2"
@@ -171,6 +268,11 @@ def execute_merge(
                 # persist_events has no production callers. Runs before decision
                 # keying and echo folding so rejected events skip storage and
                 # downgraded events are stored already demoted.
+                original_worker_hash = event.content_hash
+                worker = _legacy_worker_candidate(conn, event)
+                if worker and event.event_type not in CLAIM_TYPES:
+                    stats["rejected"] += 1
+                    continue
                 verdict = admit(event, ground)
                 if verdict.rule_id:
                     record_verdict(
@@ -184,6 +286,7 @@ def execute_merge(
                     stats["rejected"] = stats.get("rejected", 0) + 1
                     continue
                 apply_verdict(event, verdict)
+                admitted_indices.append(index)
 
                 # J2: derive the decision key at the single mint choke point so
                 # every extraction path (broad, patterns, co-capture) gets one.
@@ -198,7 +301,8 @@ def execute_merge(
                     event.id = echo_id
                     stats["updated"] += 1
                     continue
-                outcome, row_id = _insert_or_update(conn, event, extractor_version=extractor_version)
+                outcome, row_id = _insert_or_update(conn, event, extractor_version=extractor_version,
+                                                    original_worker_hash=original_worker_hash if worker else None)
                 stats[outcome] += 1
                 event.id = row_id  # needed by cascade_component_status
 
@@ -252,6 +356,8 @@ def execute_merge(
                      evidence_id),
                 )
         outcome = "committed"
+        for index in admitted_indices:
+            original_candidates[index].__dict__.update(candidates[index].__dict__)
 
     except Exception as exc:
         if timing is not None:
@@ -377,8 +483,48 @@ def _insert_or_update(
     event: Event,
     *,
     extractor_version: str = "cognikernel.v2",
+    original_worker_hash: str | None = None,
 ) -> tuple[str, int]:
     """INSERT or UPDATE without committing — for use inside execute_merge."""
+    original_worker_hash = original_worker_hash or event.content_hash
+    worker = _legacy_worker_candidate(conn, event)
+    if worker:
+        _relocate_worker_retry(conn, event, original_worker_hash)
+    collision = conn.execute(
+        "SELECT id, event_type, payload, evidence_id, captured_at_sha FROM events WHERE project_id=? AND content_hash=?",
+        (event.project_id, event.content_hash),
+    ).fetchone()
+    if collision and worker and _worker_evidence(conn, event.project_id, collision["evidence_id"]):
+        scope = event.payload.get("swarm_scope")
+        if (scope and json.loads(collision["payload"]).get("swarm_scope") is None
+                and _corroborated_worker_scope(conn, event.project_id, event.evidence_id, event.captured_at_sha) == scope
+                and (collision["event_type"] != event.event_type
+                     or collision["captured_at_sha"] != event.captured_at_sha
+                     or _corroborated_worker_scope(conn, event.project_id, collision["evidence_id"],
+                                                   collision["captured_at_sha"]) != scope)):
+            # The new source can support its own claim, but the historical
+            # record has contradictory attribution. Retain the old event and
+            # its audit history separately from the corroborated scoped claim.
+            historical_hash = hashlib.sha256(json.dumps(
+                ("legacy-unverified-worker", event.project_id, collision["id"], event.content_hash),
+            ).encode()).hexdigest()
+            conn.execute("UPDATE events SET content_hash=? WHERE id=?", (historical_hash, collision["id"]))
+            collision = None
+    if collision and worker != bool(is_worker_proposal(json.loads(collision["payload"])) or
+                                    _worker_evidence(conn, event.project_id, collision["evidence_id"])):
+        if not worker:
+            # An earlier unscoped worker occupied the ordinary claim's hash.
+            # Relocate only its hash, preserving its event ID and all audit links.
+            source = _worker_evidence(conn, event.project_id, collision["evidence_id"])
+            legacy_hash = (None if source is None else _scoped_worker_hash(
+                event.project_id, collision["event_type"], event.content_hash, source,
+            )[1])
+            if legacy_hash is None or conn.execute("SELECT 1 FROM events WHERE project_id=? AND content_hash=?",
+                                                   (event.project_id, legacy_hash)).fetchone():
+                legacy_hash = hashlib.sha256(json.dumps(("legacy-worker", event.project_id, event.content_hash)).encode()).hexdigest()
+            conn.execute("UPDATE events SET content_hash=? WHERE id=?", (legacy_hash, collision["id"]))
+        else:
+            event.content_hash = hashlib.sha256(json.dumps(("worker", event.content_hash)).encode()).hexdigest()
     try:
         cursor = conn.execute(
             """
@@ -407,10 +553,13 @@ def _insert_or_update(
         if not conn.in_transaction:
             raise
         row = conn.execute(
-            "SELECT id, session_id FROM events WHERE project_id = ? AND content_hash = ?",
+            "SELECT id, session_id, payload, evidence_id, captured_at_sha, event_type "
+            "FROM events WHERE project_id = ? AND content_hash = ?",
             (event.project_id, event.content_hash),
         ).fetchone()
         row_id = row["id"]
+        if worker:
+            _restore_worker_scope(conn, event, row)
         # F9: mention/weight bumps credit CROSS-SESSION restatements only.
         # Under delta ingest (I2), an in-session duplicate is overwhelmingly the
         # overlap window re-extracting the same lines on the next firing — not a
@@ -471,13 +620,15 @@ def _find_echo(conn: sqlite3.Connection, event: Event) -> int | None:
         return None
     rows = conn.execute(
         """
-        SELECT id, payload FROM events
-        WHERE project_id    = ?
-          AND event_type    = ?
-          AND archived      = 0
-          AND superseded_by IS NULL
-          AND content_hash != ?
-        ORDER BY id DESC
+        SELECT e.id, e.payload FROM events e
+        LEFT JOIN raw_evidence source ON source.id=e.evidence_id AND source.project_id=e.project_id
+        WHERE e.project_id    = ?
+          AND e.event_type    = ?
+          AND e.archived      = 0
+          AND e.superseded_by IS NULL
+          AND e.content_hash != ?
+          AND json_extract(source.metadata, '$.swarm_parent') IS NULL
+        ORDER BY e.id DESC
         """,
         (event.project_id, event.event_type, event.content_hash),
     ).fetchall()
@@ -550,11 +701,13 @@ def _cross_type_dedup(
     placeholders = ",".join("?" * len(peer_types))
     rows = conn.execute(
         f"""
-        SELECT id, event_type, payload FROM events
-        WHERE project_id    = ?
-          AND event_type    IN ({placeholders})
-          AND archived      = 0
-          AND superseded_by IS NULL
+        SELECT e.id, e.event_type, e.payload FROM events e
+        LEFT JOIN raw_evidence source ON source.id=e.evidence_id AND source.project_id=e.project_id
+        WHERE e.project_id    = ?
+          AND e.event_type    IN ({placeholders})
+          AND e.archived      = 0
+          AND e.superseded_by IS NULL
+          AND json_extract(source.metadata, '$.swarm_parent') IS NULL
         """,
         (event.project_id, *peer_types),
     ).fetchall()
