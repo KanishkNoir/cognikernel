@@ -20,6 +20,7 @@ import json
 import logging
 import sqlite3
 import time
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -90,11 +91,11 @@ def _scoped_worker_hash(project_id: str, event_type: str, content_hash: str, evi
 
 
 def _legacy_worker_candidate(conn: sqlite3.Connection, event: Event) -> bool:
-    if is_worker_proposal(event.payload):
+    if event.payload.get("swarm_scope"):
         return True
     evidence = _worker_evidence(conn, event.project_id, event.evidence_id)
     if evidence is None:
-        return False
+        return is_worker_proposal(event.payload)
     scope, scoped_hash = _scoped_worker_hash(event.project_id, event.event_type, event.content_hash, evidence)
     event.payload["swarm_scope"] = scope
     if event.payload.get("authority") == "user_stated":
@@ -110,7 +111,7 @@ def _relocate_worker_retry(conn: sqlite3.Connection, event: Event, original_hash
         "SELECT id, event_type, evidence_id, payload FROM events WHERE project_id=? AND content_hash=?",
         (event.project_id, original_hash),
     ).fetchone()
-    if legacy and legacy["event_type"] == event.event_type and not is_worker_proposal(json.loads(legacy["payload"])):
+    if legacy and legacy["event_type"] == event.event_type and not json.loads(legacy["payload"]).get("swarm_scope"):
         source = _worker_evidence(conn, event.project_id, legacy["evidence_id"])
         if source is not None and _scoped_worker_hash(
             event.project_id, legacy["event_type"], original_hash, source,
@@ -161,10 +162,12 @@ def merge_event(conn: sqlite3.Connection, event: Event) -> tuple[str, int]:
     Returns ("inserted", row_id) or ("updated", row_id).
     Commits after the operation — use _insert_or_update() inside transactions.
     """
+    candidate = deepcopy(event)
     with conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        outcome, row_id = _insert_or_update(conn, event)
+        outcome, row_id = _insert_or_update(conn, candidate)
+    event.__dict__.update(candidate.__dict__)
     return outcome, row_id
 
 
@@ -209,6 +212,9 @@ def execute_merge(
         evidence_id = candidates[0].evidence_id
     if not candidates and evidence_id is None:
         return stats
+    original_candidates = candidates
+    candidates = [deepcopy(event) for event in original_candidates]
+    admitted_indices = []
 
     merge_policy = None
     extractor_version = "cognikernel.v2"
@@ -280,6 +286,7 @@ def execute_merge(
                     stats["rejected"] = stats.get("rejected", 0) + 1
                     continue
                 apply_verdict(event, verdict)
+                admitted_indices.append(index)
 
                 # J2: derive the decision key at the single mint choke point so
                 # every extraction path (broad, patterns, co-capture) gets one.
@@ -349,6 +356,8 @@ def execute_merge(
                      evidence_id),
                 )
         outcome = "committed"
+        for index in admitted_indices:
+            original_candidates[index].__dict__.update(candidates[index].__dict__)
 
     except Exception as exc:
         if timing is not None:
