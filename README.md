@@ -16,6 +16,10 @@ Open-source project memory and swarm auditing for AI coding agents.
 [![Python](https://img.shields.io/pypi/pyversions/cognikernel.svg)](https://pypi.org/project/cognikernel/)
 [![License](https://img.shields.io/github/license/KanishkNoir/cognikernel.svg)](LICENSE)
 
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_215698e462f216afa6189a61813e6261>)
+
 [Quickstart](#quickstart) · [How it works](#the-memory-loop) · [Benchmarks](#what-it-saves-you) · [Hosted overview](https://kanishknoir.github.io/cognikernel/)
 
 </div>
